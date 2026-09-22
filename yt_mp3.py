@@ -310,7 +310,7 @@ HTML = """<!DOCTYPE html>
 <body>
 <div class="container">
   <h1><span>YT</span>-TIKTOK-MP3</h1>
-  <input type="text" id="url" placeholder="Paste a YouTube or TikTok link here..." autofocus>
+  <input type="text" id="url" placeholder="Paste a YouTube, TikTok or Instagram link here..." autofocus>
   <div class="format-row">
     <div class="format-btn active" data-fmt="mp4" onclick="setFormat(this)">
       Video<span class="format-label">MP4</span>
@@ -694,27 +694,54 @@ def patch_avi_sps(filepath):
         f.write(bytes(avi))
 
 
-def srv3_to_text(path, timestamps):
-    """YouTube srv3 caption XML -> plain text. Returns (auto_generated, text).
-
-    Word-level timing (<s t="...">) only ever appears on machine-transcribed
-    tracks, so its presence tells ASR captions from author-written subtitles."""
-    root = ET.parse(path).getroot()
-    auto = any(s.get("t") for p in root.iter("p") for s in p.iter("s"))
+def _render_captions(items, timestamps):
+    """[(ms, text)] -> transcript. Shared by every caption format we read."""
     lines, prev = [], None
-    for p in root.iter("p"):
-        txt = re.sub(r"\s+", " ", "".join(p.itertext())).strip()
+    for ms, txt in items:
         if not txt or txt == prev:      # rolling captions repeat the previous line
             continue
         prev = txt
-        if timestamps:
-            ms = int(p.get("t") or 0)
-            lines.append("[%02d:%02d] %s" % (ms // 60000, ms // 1000 % 60, txt))
-        else:
-            lines.append(txt)
+        lines.append("[%02d:%02d] %s" % (ms // 60000, ms // 1000 % 60, txt)
+                     if timestamps else txt)
     if timestamps:
-        return auto, "\n".join(lines)
-    return auto, re.sub(r"(?<=[.!?\u2026]) +", "\n", " ".join(lines))   # 1 phrase/ligne
+        return "\n".join(lines)
+    return re.sub(r"(?<=[.!?\u2026]) +", "\n", " ".join(lines))   # 1 phrase/ligne
+
+
+def _vtt_ms(stamp):
+    """'01:02:03.400' or '02:03.400' -> milliseconds."""
+    parts = stamp.replace(",", ".").split(":")
+    sec = float(parts[-1])
+    mins = int(parts[-2]) if len(parts) > 1 else 0
+    hrs = int(parts[-3]) if len(parts) > 2 else 0
+    return int((hrs * 3600 + mins * 60 + sec) * 1000)
+
+
+def captions_to_text(path, timestamps):
+    """Caption file -> (asr, text). asr is True for machine transcription, False
+    for author-written subtitles, None when the format does not say.
+
+    YouTube serves srv3 (XML); TikTok only ever serves WebVTT."""
+    if path.endswith(".srv3"):
+        root = ET.parse(path).getroot()
+        # Word-level timing (<s t="...">) only appears on machine-transcribed tracks.
+        asr = any(s.get("t") for p in root.iter("p") for s in p.iter("s"))
+        items = [(int(p.get("t") or 0),
+                  re.sub(r"\s+", " ", "".join(p.itertext())).strip())
+                 for p in root.iter("p")]
+        return asr, _render_captions(items, timestamps)
+
+    items = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for block in fh.read().split("\n\n"):
+            rows = [r.strip() for r in block.strip().splitlines() if r.strip()]
+            stamp = next((i for i, r in enumerate(rows) if "-->" in r), None)
+            if stamp is None:
+                continue        # WEBVTT header, NOTE/STYLE/REGION block
+            txt = re.sub(r"<[^>]+>", "", " ".join(rows[stamp + 1:]))   # <c>, <00:00:01.000>
+            items.append((_vtt_ms(rows[stamp].split("-->")[0].strip()),
+                          re.sub(r"\s+", " ", txt).strip()))
+    return None, _render_captions(items, timestamps)
 
 
 class YTHandler(http.server.BaseHTTPRequestHandler):
@@ -884,8 +911,9 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         fmt = body.get("format", "mp3")
         quality = body.get("quality", "hq")
 
-        if not re.match(r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com)/", url):
-            self.respond({"ok": False, "error": "Invalid YouTube or TikTok link"})
+        if not re.match(r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com|instagram\.com)/", url):
+            self.respond({"ok": False,
+                          "error": "Invalid YouTube, TikTok or Instagram link"})
             return
 
         # Run the conversion in a background thread; the client polls
@@ -935,6 +963,10 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         quality = body.get("quality", "hq")
         title = body.get("title", "") or ""
 
+        if fmt == "txt":
+            self.respond({"ok": False,
+                          "error": "视频号 n expose pas de sous-titres : transcript impossible"})
+            return
         if not re.match(r"https://[\w.-]*qq\.com/", url):
             self.respond({"ok": False,
                           "error": "URL video 视频号 invalide (finder.video.qq.com attendu)"})
@@ -1149,31 +1181,35 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         try:
             progress(phase="download", percent=0)
             with tempfile.TemporaryDirectory() as tmp:
-                srv3 = None
-                # Original track first (no machine translation), then fr, then en.
-                for langs in (".*-orig", "fr", "en"):
+                cap = None
+                # Original track first (no machine translation); the second pass
+                # catches fr-CA, en-US, TikTok's eng-US, and the like.
+                for langs in (".*-orig", "fr.*,en.*"):
                     cmd = [YTDLP, "--newline", "--skip-download",
                            "--write-subs", "--write-auto-subs", "--sub-langs", langs,
-                           "--sub-format", "srv3", "--no-playlist",
+                           "--sub-format", "srv3/vtt/best", "--no-playlist",
                            "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
                     rc, out, err = self._stream_process(cmd, 180)
                     if rc == -9:
                         return {"ok": False, "error": "Timeout (>3min)"}
-                    found = sorted(f for f in os.listdir(tmp) if f.endswith(".srv3"))
+                    found = sorted(f for f in os.listdir(tmp)
+                                   if f.endswith((".srv3", ".vtt")))
                     if found:
                         # A multi-audio video exposes one "original" track per dub;
                         # keep a language we can read rather than an arbitrary one.
-                        srv3 = next((f for f in found
-                                     if re.search(r"\.(fr|en)[\w-]*\.srv3$", f)), found[0])
+                        cap = next((f for f in found
+                                    if re.search(r"\.(fr|en)[\w-]*\.(srv3|vtt)$", f)),
+                                   found[0])
                         break
-                if not srv3:
+                if not cap:
                     return {"ok": False,
                             "error": "Aucun sous-titre disponible sur cette video"}
                 progress(phase="encode", percent=50)
-                auto, body = srv3_to_text(os.path.join(tmp, srv3), timestamps)
-                base, lang = srv3[:-len(".srv3")].rsplit(".", 1)
-                origin = ("sous-titres auto-generes (ASR, transcription approximative)"
-                          if auto else "sous-titres rediges par l'auteur")
+                asr, body = captions_to_text(os.path.join(tmp, cap), timestamps)
+                base, lang = os.path.splitext(cap)[0].rsplit(".", 1)
+                origin = {True: "sous-titres auto-generes (ASR, transcription approximative)",
+                          False: "sous-titres rediges par l'auteur"}.get(
+                              asr, "sous-titres de la plateforme (origine non indiquee)")
                 name = base + "." + lang + ".txt"
                 with open(os.path.join(self.download_dir, name), "w",
                           encoding="utf-8") as fh:
