@@ -16,6 +16,8 @@ import glob
 import threading
 import uuid
 import time
+import tempfile
+import xml.etree.ElementTree as ET
 
 DEFAULT_PORT = 8899
 DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
@@ -178,11 +180,14 @@ HTML = """<!DOCTYPE html>
   input::placeholder { color: #666; }
   .format-row {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 12px;
   }
   .format-btn {
-    flex: 1;
+    /* min basis: the five formats fit one row at 520px and wrap, rather than
+       being crushed, on a phone */
+    flex: 1 1 72px;
     padding: 10px;
     border: 2px solid #333;
     border-radius: 8px;
@@ -319,16 +324,25 @@ HTML = """<!DOCTYPE html>
     <div class="format-btn" data-fmt="avi169" onclick="setFormat(this)">
       AVI 16:9<span class="format-label">Letterbox</span>
     </div>
+    <div class="format-btn" data-fmt="txt" onclick="setFormat(this)">
+      Texte<span class="format-label">Transcript</span>
+    </div>
   </div>
   <div class="quality-row" id="qualityRow">
-    <div class="quality-btn active" data-q="hq" onclick="setQuality(this)">
+    <div class="quality-btn q-media active" data-q="hq" onclick="setQuality(this)">
       HQ<span class="format-label">Best image</span>
     </div>
-    <div class="quality-btn" data-q="light" onclick="setQuality(this)">
+    <div class="quality-btn q-media" data-q="light" onclick="setQuality(this)">
       Light<span class="format-label">Smaller</span>
     </div>
-    <div class="quality-btn" data-q="aigo" id="aigoBtn" onclick="setQuality(this)">
+    <div class="quality-btn q-media" data-q="aigo" id="aigoBtn" onclick="setQuality(this)">
       Aigo<span class="format-label">Player</span>
+    </div>
+    <div class="quality-btn q-txt" data-q="plain" style="display:none" onclick="setQuality(this)">
+      Brut<span class="format-label">Sans horodatage</span>
+    </div>
+    <div class="quality-btn q-txt" data-q="stamps" style="display:none" onclick="setQuality(this)">
+      Horodate<span class="format-label">[mm:ss]</span>
     </div>
   </div>
   <div id="wxBox" style="display:none;margin-top:12px">
@@ -380,8 +394,17 @@ function setFormat(el) {
   el.classList.add('active');
   currentFormat = el.dataset.fmt;
   const aigoBtn = document.getElementById('aigoBtn');
-  if (currentFormat === 'avi' || currentFormat === 'avi169') {
+  const isTxt = currentFormat === 'txt';
+  document.querySelectorAll('.q-media').forEach(b => b.style.display = isTxt ? 'none' : '');
+  document.querySelectorAll('.q-txt').forEach(b => b.style.display = isTxt ? '' : 'none');
+  if (isTxt) {
     qualityRow.classList.add('visible');
+    setQuality(document.querySelector('[data-q="plain"]'));
+  } else if (currentFormat === 'avi' || currentFormat === 'avi169') {
+    qualityRow.classList.add('visible');
+    if (currentQuality === 'plain' || currentQuality === 'stamps') {
+      setQuality(document.querySelector('[data-q="hq"]'));
+    }
     aigoBtn.style.display = currentFormat === 'avi169' ? '' : 'none';
     if (currentFormat !== 'avi169' && currentQuality === 'aigo') {
       setQuality(document.querySelector('[data-q="hq"]'));
@@ -671,6 +694,29 @@ def patch_avi_sps(filepath):
         f.write(bytes(avi))
 
 
+def srv3_to_text(path, timestamps):
+    """YouTube srv3 caption XML -> plain text. Returns (auto_generated, text).
+
+    Word-level timing (<s t="...">) only ever appears on machine-transcribed
+    tracks, so its presence tells ASR captions from author-written subtitles."""
+    root = ET.parse(path).getroot()
+    auto = any(s.get("t") for p in root.iter("p") for s in p.iter("s"))
+    lines, prev = [], None
+    for p in root.iter("p"):
+        txt = re.sub(r"\s+", " ", "".join(p.itertext())).strip()
+        if not txt or txt == prev:      # rolling captions repeat the previous line
+            continue
+        prev = txt
+        if timestamps:
+            ms = int(p.get("t") or 0)
+            lines.append("[%02d:%02d] %s" % (ms // 60000, ms // 1000 % 60, txt))
+        else:
+            lines.append(txt)
+    if timestamps:
+        return auto, "\n".join(lines)
+    return auto, re.sub(r"(?<=[.!?\u2026]) +", "\n", " ".join(lines))   # 1 phrase/ligne
+
+
 class YTHandler(http.server.BaseHTTPRequestHandler):
 
     download_dir = DEFAULT_DIR
@@ -868,6 +914,9 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                                        quality=quality, progress=prog)
             elif fmt == "mp4":
                 res = self.convert_mp4(url, progress=prog)
+            elif fmt == "txt":
+                res = self.convert_txt(url, timestamps=(quality == "stamps"),
+                                       progress=prog)
             else:
                 res = self.convert_mp3(url, progress=prog)
         except Exception as e:
@@ -1092,6 +1141,46 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                 return {"ok": False, "error": "Timeout (>5min)"}
             e = err.strip().split("\n")[-1] if err.strip() else "yt-dlp error"
             return {"ok": False, "error": e[:200]}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:200]}
+
+    def convert_txt(self, url, timestamps, progress):
+        """Save the video's captions as a plain .txt transcript (no media download)."""
+        try:
+            progress(phase="download", percent=0)
+            with tempfile.TemporaryDirectory() as tmp:
+                srv3 = None
+                # Original track first (no machine translation), then fr, then en.
+                for langs in (".*-orig", "fr", "en"):
+                    cmd = [YTDLP, "--newline", "--skip-download",
+                           "--write-subs", "--write-auto-subs", "--sub-langs", langs,
+                           "--sub-format", "srv3", "--no-playlist",
+                           "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
+                    rc, out, err = self._stream_process(cmd, 180)
+                    if rc == -9:
+                        return {"ok": False, "error": "Timeout (>3min)"}
+                    found = sorted(f for f in os.listdir(tmp) if f.endswith(".srv3"))
+                    if found:
+                        # A multi-audio video exposes one "original" track per dub;
+                        # keep a language we can read rather than an arbitrary one.
+                        srv3 = next((f for f in found
+                                     if re.search(r"\.(fr|en)[\w-]*\.srv3$", f)), found[0])
+                        break
+                if not srv3:
+                    return {"ok": False,
+                            "error": "Aucun sous-titre disponible sur cette video"}
+                progress(phase="encode", percent=50)
+                auto, body = srv3_to_text(os.path.join(tmp, srv3), timestamps)
+                base, lang = srv3[:-len(".srv3")].rsplit(".", 1)
+                origin = ("sous-titres auto-generes (ASR, transcription approximative)"
+                          if auto else "sous-titres rediges par l'auteur")
+                name = base + "." + lang + ".txt"
+                with open(os.path.join(self.download_dir, name), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("# %s\n%s | langue %s | %s\n\n%s\n"
+                             % (base, url, lang, origin, body))
+                progress(phase="encode", percent=100)
+                return {"ok": True, "file": name}
         except Exception as e:
             return {"ok": False, "error": str(e)[:200]}
 
