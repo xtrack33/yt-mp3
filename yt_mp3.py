@@ -15,6 +15,7 @@ import urllib.request
 import collections
 import math
 import glob
+import html
 import threading
 import uuid
 import time
@@ -41,7 +42,9 @@ WHISPER_BIN = os.environ.get("YTMP3_WHISPER_BIN") or shutil.which("whisper-cli")
 WHISPER_MODEL = os.environ.get("YTMP3_WHISPER_MODEL",
                                "/opt/whisper.cpp/models/ggml-tiny-q5_1.bin")
 WHISPER_MAX_SECONDS = int(os.environ.get("YTMP3_WHISPER_MAX_SECONDS", 600))
-WHISPER_TIMEOUT = 1800
+# Audio is always cut into chunks this long: whisper-cli holds its whole input in
+# RAM as 32-bit floats (~230 MB per hour of audio).
+WHISPER_CHUNK_SECONDS = 3600
 TRANSCRIPT_HOST_RE = r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com)/"
 
 
@@ -946,12 +949,37 @@ class HourlyQuota:
 TRANSCRIPT_QUOTA = HourlyQuota(TRANSCRIPT_PER_HOUR)
 
 
+# code -> (HTTP status, what the caller should do). Feeds the API answers and both
+# renderings of the docs (/api and /llms.txt).
+API_ERRORS = {
+    "unknown_parameter": (422, "Only `url` is accepted. Drop the other parameters and send the "
+                               "request again."),
+    "missing_parameter": (422, "Add `url=<video link>` to the query string."),
+    "invalid_url": (422, "Send a YouTube (youtube.com, youtu.be) or TikTok (tiktok.com) video "
+                         "link."),
+    "audio_too_long": (422, "The video has no captions and its audio is longer than the "
+                            "speech-to-text limit (%d minutes). Retrying will not help: pick "
+                            "another video." % (WHISPER_MAX_SECONDS // 60)),
+    "quota_exceeded": (429, "The hourly limit is reached. Wait the number of seconds given in "
+                            "the `Retry-After` header (also in the message), then send the "
+                            "same request again."),
+    "no_captions": (404, "The video has no captions and this server has no speech-to-text. "
+                         "Retrying will not help."),
+    "timeout": (504, "The platform or the speech-to-text did not finish in time. Retry once, "
+                     "later."),
+    "upstream_error": (502, "The video could not be read; the message says what failed. Retry "
+                            "once, later. If it fails again, the video is probably private, "
+                            "deleted or blocked in the server's region."),
+}
+
+
 class TranscriptError(Exception):
     """A refusal or failure, carrying the fields of the API error envelope."""
 
-    def __init__(self, status, code, message, location=None, retry_after=None):
+    def __init__(self, code, message, location=None, retry_after=None):
         super().__init__(message)
-        self.status, self.code, self.message = status, code, message
+        self.status = API_ERRORS[code][0]
+        self.code, self.message = code, message
         self.location, self.retry_after = location, retry_after
 
 
@@ -983,6 +1011,40 @@ def _dedupe(items):
     return out
 
 
+# A sentence running longer than this is also cut at its next comma, so every
+# segment can still be located precisely (small Whisper models punctuate sparsely).
+SENTENCE_MAX_MS = 15000
+_CLAUSE_END = re.compile(r"[,;:\uff0c\u3001]$")
+_SENTENCE_END = re.compile(r"[.!?…。！？][\"'»”)\]]*$")
+
+
+def _by_sentence(units):
+    """[(ms, text)] -> one (ms, sentence) per sentence, timed at the unit where the
+    sentence starts. Units are words (Whisper) or caption cues, each text carrying
+    its own leading space. A sentence past SENTENCE_MAX_MS ends at its next comma. Text without any sentence end (YouTube automatic
+    captions are unpunctuated) cannot be split: its units are kept as they are.
+    ponytail: a period inside an abbreviation ("M. Dupont") ends a sentence;
+    a real sentence splitter would be the upgrade."""
+    if not any(_SENTENCE_END.search(t.strip()) for _, t in units):
+        return [(ms, t.strip()) for ms, t in units if t.strip()]
+    out, words, start = [], [], None
+    for ms, text in units:
+        # A cue may close one sentence and open the next one.
+        for piece in re.split(r"(?<=[.!?…。！？])(?= )", text):
+            if not piece.strip():
+                continue
+            if start is None:
+                start = ms
+            words.append(piece)
+            if _SENTENCE_END.search(piece.strip()) or (
+                    ms - start >= SENTENCE_MAX_MS and _CLAUSE_END.search(piece.strip())):
+                out.append((start, "".join(words).strip()))
+                words, start = [], None
+    if words:
+        out.append((start, "".join(words).strip()))
+    return out
+
+
 def captions_to_items(path):
     """Caption file -> (asr, [(ms, text)]). asr is True for machine transcription,
     False for author-written subtitles, None when the format does not say.
@@ -995,7 +1057,7 @@ def captions_to_items(path):
         items = [(int(p.get("t") or 0),
                   re.sub(r"\s+", " ", "".join(p.itertext())).strip())
                  for p in root.iter("p")]
-        return asr, _dedupe(items)
+        return asr, _by_sentence([(ms, " " + t) for ms, t in _dedupe(items)])
 
     items = []
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -1007,36 +1069,77 @@ def captions_to_items(path):
             txt = re.sub(r"<[^>]+>", "", " ".join(rows[stamp + 1:]))   # <c>, <00:00:01.000>
             items.append((_vtt_ms(rows[stamp].split("-->")[0].strip()),
                           re.sub(r"\s+", " ", txt).strip()))
-    return None, _dedupe(items)
+    return None, _by_sentence([(ms, " " + t) for ms, t in _dedupe(items)])
 
 
-API_DOC = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>YT-TIKTOK-MP3 API</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;line-height:1.5">
-<h1>API</h1>
-<h2 id="transcript">GET /api/transcript?url=LINK</h2>
-<p>Transcript of a YouTube or TikTok video, as JSON. Each segment has its start time in seconds.
-The captions of the video are used when it has some (<code>"source": "captions"</code>); otherwise the speech
-is transcribed on the server by Whisper (<code>"source": "whisper"</code>), which takes about 5 times the length
-of the audio. The request stays open until the transcript is ready.</p>
-<p>Limit: <b>%(per_hour)d transcripts per hour for the whole server</b>. Every call to the platform counts, including
-transcripts written next to a download. Requests refused for a bad parameter do not count.</p>
-<pre>{"ok": true, "lang": "en", "asr": true, "source": "captions", "segments": [{"start": 1.25, "text": "..."}]}</pre>
-<h2>Errors</h2>
-<p>Every error has the same envelope: <code>{"ok": false, "error": {"code", "message", "location", "doc"}}</code>.
-<code>location</code> names the query parameter at fault.</p>
-<h3 id="unknown_parameter">unknown_parameter (422)</h3><p>Only <code>url</code> is accepted.</p>
-<h3 id="missing_parameter">missing_parameter (422)</h3><p>Send <code>url=LINK</code>.</p>
-<h3 id="invalid_url">invalid_url (422)</h3><p>The link must be a YouTube or TikTok video.</p>
-<h3 id="quota_exceeded">quota_exceeded (429)</h3><p>Hourly limit reached. Wait the seconds given in the
-<code>Retry-After</code> header, then send the same request again.</p>
-<h3 id="no_captions">no_captions (404)</h3><p>The video has no caption track and speech-to-text is not installed.</p>
-<h3 id="audio_too_long">audio_too_long (422)</h3><p>The video has no captions and is longer than the speech-to-text
-limit (%(max_min)d minutes). Use a shorter video.</p>
-<h3 id="timeout">timeout (504)</h3><p>The platform or the speech-to-text did not finish in time. Retry later.</p>
-<h3 id="upstream_error">upstream_error (502)</h3><p>Unexpected failure while reading the captions. The message says what failed.</p>
-</body></html>
-""" % {"per_hour": TRANSCRIPT_PER_HOUR, "max_min": WHISPER_MAX_SECONDS // 60}
+def api_doc_markdown():
+    """The API guide, written for AI agents first. /llms.txt serves it as is."""
+    errors = "\n\n".join("### %s (%d)\n\n%s" % (code, status, fix)
+                         for code, (status, fix) in API_ERRORS.items())
+    return """# YT-TIKTOK-MP3 API
+
+> Timestamped transcript of a YouTube or TikTok video, one sentence per segment, as JSON.
+> No key, no account: one GET request, which stays open until the transcript is ready.
+
+## transcript: GET /api/transcript?url=<video link>
+
+    curl '%(base)s/api/transcript?url=https://www.youtube.com/watch?v=UF8uR6Z6KLc'
+
+URL-encode the link if it carries its own `&` parameters.
+
+Answer (200):
+
+    {"ok": true, "lang": "en-orig", "asr": true, "source": "captions",
+     "segments": [{"start": 7.52, "text": "this program is brought to you by"},
+                  {"start": 8.96, "text": "Stanford University please visit us at"}]}
+
+(This video only has YouTube's unpunctuated automatic captions, hence one caption line per
+segment. Punctuated sources give one sentence per segment.)
+
+- `segments`: the transcript in order, one entry per sentence. A sentence running past
+  %(sentence_s)d seconds is cut at its next comma. `start` is the second where the segment
+  begins, counted from the start of the video. To point at a moment, quote
+  `start`; on YouTube, `&t=<start rounded down>s` opens the video there.
+- Text without punctuation (YouTube automatic captions) cannot be cut into sentences: each
+  segment is then one caption line.
+- `source`: `captions` when the video has its own subtitles (answers within seconds), `whisper`
+  when the speech is transcribed on this server. Whisper takes about 5 times the audio
+  length and is limited to %(max_min)d minutes of audio. The audio is cut into %(chunk_min)d-minute
+  chunks; `start` stays continuous across them.
+- `asr`: `true` for machine transcription (automatic captions or Whisper), `false` for
+  subtitles written by the author, `null` when the platform does not say. Machine text can
+  misspell names and rare words.
+- `lang`: the language code as the source gives it (`en`, `fr`, `en-orig`, `fra-FR`, ...).
+
+Limit: %(per_hour)d transcripts per hour for the whole server, shared with the web page. Every
+request that reaches the platform counts, whatever its outcome; a request refused for a bad
+parameter does not. Keep the result instead of asking twice for the same video.
+
+## Errors
+
+Every error has the same shape:
+
+    {"ok": false, "error": {"code": "quota_exceeded", "message": "...",
+     "location": null, "doc": "%(base)s/api#quota_exceeded"}}
+
+`code` never changes; `message` says what was wrong; `location` names the query parameter
+at fault (`["query", "url"]`), or is `null`. Find the code below and do what it says.
+
+%(errors)s
+""" % {"base": PUBLIC_URL, "per_hour": TRANSCRIPT_PER_HOUR, "max_min": WHISPER_MAX_SECONDS // 60,
+       "chunk_min": WHISPER_CHUNK_SECONDS // 60, "sentence_s": SENTENCE_MAX_MS // 1000,
+       "errors": errors}
+
+
+def api_doc_html():
+    """/api: the same guide for a browser, each lowercase heading an anchor the
+    error envelope links to (/api#quota_exceeded)."""
+    lines = [re.sub(r"^(#{2,3}) ([a-z_]+)(.*)$", r'<b id="\2">\1 \2\3</b>', line)
+             for line in html.escape(api_doc_markdown(), quote=False).split("\n")]
+    return ('<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
+            '<title>YT-TIKTOK-MP3 API</title></head><body><pre style="white-space:pre-wrap;'
+            'max-width:100ch;margin:40px auto;font:14px/1.5 ui-monospace,monospace">'
+            + "\n".join(lines) + "</pre></body></html>\n")
 
 
 class YTHandler(http.server.BaseHTTPRequestHandler):
@@ -1090,11 +1193,15 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             self.serve_progress()
         elif urllib.parse.urlparse(self.path).path == "/api/transcript":
             self.serve_api_transcript()
-        elif urllib.parse.urlparse(self.path).path == "/api":
+        elif urllib.parse.urlparse(self.path).path in ("/api", "/llms.txt"):
+            raw = self.path.startswith("/llms.txt")
+            body = (api_doc_markdown() if raw else api_doc_html()).encode()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", "text/markdown; charset=utf-8" if raw
+                             else "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(API_DOC.encode())
+            self.wfile.write(body)
         elif self.path.startswith("/wx/resolve"):
             self.serve_wx_resolve()
         elif self.path.startswith("/wx-userscript.user.js"):
@@ -1493,7 +1600,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         each download all go through here, so they share TRANSCRIPT_QUOTA."""
         ok, wait = TRANSCRIPT_QUOTA.take()
         if not ok:
-            raise TranscriptError(429, "quota_exceeded",
+            raise TranscriptError("quota_exceeded",
                                   "Transcript limit reached (%d per hour). Retry in %d s."
                                   % (TRANSCRIPT_PER_HOUR, wait), retry_after=wait)
         progress(phase="download", percent=0)
@@ -1508,7 +1615,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                        "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
                 rc, out, err = self._stream_process(cmd, 180)
                 if rc == -9:
-                    raise TranscriptError(504, "timeout", "Caption fetch timed out (>3 min).")
+                    raise TranscriptError("timeout", "Caption fetch timed out (>3 min).")
                 found = sorted(f for f in os.listdir(tmp)
                                if f.endswith((".srv3", ".vtt")))
                 if found:
@@ -1530,10 +1637,10 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         """No caption track: transcribe the speech of `media` (the file a download
         just wrote), or of the audio fetched from the platform."""
         if not (os.path.isfile(WHISPER_BIN) and os.path.isfile(WHISPER_MODEL)):
-            raise TranscriptError(404, "no_captions",
+            raise TranscriptError("no_captions",
                                   "This video has no caption track and speech-to-text "
                                   "is not installed on this server.")
-        too_long = TranscriptError(422, "audio_too_long",
+        too_long = TranscriptError("audio_too_long",
                                    "This video has no captions and lasts more than %d s, "
                                    "the speech-to-text limit." % WHISPER_MAX_SECONDS,
                                    location=["query", "url"])
@@ -1547,44 +1654,61 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                    "--no-playlist", "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
             rc, out, err = self._stream_process(cmd, 300, self._ytdlp_cb(progress))
             if rc == -9:
-                raise TranscriptError(504, "timeout", "Audio download timed out (>5 min).")
+                raise TranscriptError("timeout", "Audio download timed out (>5 min).")
             if "does not pass filter" in out:
                 raise too_long
             got = [f for f in os.listdir(tmp) if not f.endswith(".part")]
             if not got:
-                raise TranscriptError(502, "upstream_error", "Audio download failed: %s"
+                raise TranscriptError("upstream_error", "Audio download failed: %s"
                                       % (err.strip().split("\n")[-1][:200] or "no audio"))
             src = os.path.join(tmp, got[0])
-        if self._probe(src)[0] > WHISPER_MAX_SECONDS:
+        duration = self._probe(src)[0]
+        if duration > WHISPER_MAX_SECONDS:
             raise too_long
-        wav = os.path.join(tmp, "speech.wav")
-        # whisper.cpp reads 16 kHz mono PCM only
+        chunk_dir = os.path.join(tmp, "chunks")
+        os.mkdir(chunk_dir)
+        # whisper.cpp reads 16 kHz mono PCM only. PCM cuts on any sample, so the
+        # chunks join back without a gap.
         rc, out, err = self._stream_process(
             [FFMPEG or "ffmpeg", "-nostdin", "-y", "-i", src, "-vn",
-             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav], 300)
-        if rc != 0:
-            raise TranscriptError(502, "upstream_error", "Audio conversion failed: %s"
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+             "-f", "segment", "-segment_time", str(WHISPER_CHUNK_SECONDS),
+             os.path.join(chunk_dir, "%03d.wav")], max(300, int(duration)))
+        chunks = sorted(f for f in os.listdir(chunk_dir) if f.endswith(".wav"))
+        if rc != 0 or not chunks:
+            raise TranscriptError("upstream_error", "Audio conversion failed: %s"
                                   % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
         progress(phase="transcribe", percent=0)
-        out_base = os.path.join(tmp, "whisper")
+        words, offset_ms, lang = [], 0, None
         with YTHandler._whisper_lock:
-            rc, out, err = self._stream_process(
-                [WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav,
-                 "-l", "auto", "-t", str(os.cpu_count() or 1), "-np",
-                 "-oj", "-of", out_base], WHISPER_TIMEOUT)
-        if rc == -9:
-            raise TranscriptError(504, "timeout", "Speech-to-text timed out (>30 min).")
-        if rc != 0 or not os.path.isfile(out_base + ".json"):
-            raise TranscriptError(502, "upstream_error", "Speech-to-text failed: %s"
-                                  % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
-        with open(out_base + ".json", encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-        progress(phase="transcribe", percent=100)
-        return {"lang": data["result"]["language"],
-                "base": os.path.splitext(os.path.basename(src))[0],
-                "asr": True, "source": "whisper",
-                "items": _dedupe([(seg["offsets"]["from"], seg["text"].strip())
-                                  for seg in data["transcription"]])}
+            for i, chunk in enumerate(chunks):
+                wav = os.path.join(chunk_dir, chunk)
+                seconds = self._probe(wav)[0]
+                # One process per chunk: it exits after its chunk, handing its RAM
+                # back. -ml 1 -sow makes one segment per word, with its timing.
+                rc, out, err = self._stream_process(
+                    [WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav,
+                     "-l", "auto", "-t", str(os.cpu_count() or 1), "-np",
+                     "-ml", "1", "-sow", "-oj", "-of", wav], 300 + int(10 * seconds))
+                if rc == -9:
+                    raise TranscriptError("timeout", "Speech-to-text timed out.")
+                if rc != 0 or not os.path.isfile(wav + ".json"):
+                    raise TranscriptError("upstream_error", "Speech-to-text failed: %s"
+                                          % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
+                with open(wav + ".json", encoding="utf-8", errors="replace") as fh:
+                    data = json.load(fh)
+                lang = lang or data["result"]["language"]
+                # Whisper may stamp the last word of a chunk just past its end;
+                # clamp it so times keep increasing into the next chunk.
+                # ponytail: the word cut by a chunk boundary can come out garbled
+                # (one per hour); cutting on a silence would be the upgrade.
+                end_ms = int(seconds * 1000)
+                words += [(offset_ms + min(seg["offsets"]["from"], end_ms), seg["text"])
+                          for seg in data["transcription"]]
+                offset_ms += int(seconds * 1000)
+                progress(phase="transcribe", percent=100.0 * (i + 1) / len(chunks))
+        return {"lang": lang, "base": os.path.splitext(os.path.basename(src))[0],
+                "asr": True, "source": "whisper", "items": _by_sentence(words)}
 
     def write_transcript(self, url, timestamps, progress=lambda **kw: None, media=None):
         """Write the transcript as a .txt in the download folder. Returns its name."""
@@ -1621,24 +1745,24 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         for key in params:
             if key != "url":
                 return self.send_api_error(TranscriptError(
-                    422, "unknown_parameter",
+                    "unknown_parameter",
                     "Unknown parameter `%s`. The only accepted parameter is `url`." % key,
                     location=["query", key]))
         url = (params.get("url") or [""])[0]
         if not url:
             return self.send_api_error(TranscriptError(
-                422, "missing_parameter", "Parameter `url` is required.",
+                "missing_parameter", "Parameter `url` is required.",
                 location=["query", "url"]))
         if not re.match(TRANSCRIPT_HOST_RE, url):
             return self.send_api_error(TranscriptError(
-                422, "invalid_url", "`url` must be a YouTube or TikTok video link.",
+                "invalid_url", "`url` must be a YouTube or TikTok video link.",
                 location=["query", "url"]))
         try:
             t = self._transcript(url)
         except TranscriptError as e:
             return self.send_api_error(e)
         except Exception as e:
-            return self.send_api_error(TranscriptError(502, "upstream_error", str(e)[:200]))
+            return self.send_api_error(TranscriptError("upstream_error", str(e)[:200]))
         self.send_json(200, {"ok": True, "lang": t["lang"], "asr": t["asr"],
                              "source": t["source"],
                              "segments": [{"start": ms / 1000, "text": txt}

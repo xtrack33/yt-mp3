@@ -28,10 +28,16 @@ speech is transcribed on the server by [whisper.cpp](https://github.com/ggml-org
 from the file just downloaded, or from the audio fetched for an API call.
 Each `.txt` says where its text comes from: author captions, machine captions or Whisper.
 
+The transcript has one line per sentence, timed at the sentence's first word (Whisper) or the
+caption line it starts in. A sentence running past 15 s is cut at its next comma. YouTube's
+automatic captions carry no punctuation, so they keep one line per caption.
+
 ### Speech-to-text (optional)
 
 `whisper-cli` runs as a child process for one transcript and exits, so the model is in RAM
-only while it transcribes. One transcript runs at a time. Videos longer than
+only while it transcribes. The audio is always cut into 60-minute chunks, one process each,
+because `whisper-cli` holds its whole input in RAM (about 230 MB per hour of audio); timings
+stay continuous across chunks. One transcript runs at a time. Videos longer than
 `YTMP3_WHISPER_MAX_SECONDS` (default 600) are refused rather than transcribed for half an hour;
 the API refuses them before downloading anything.
 
@@ -77,8 +83,10 @@ GET /api/transcript?url=<YouTube or TikTok link>
 {"ok": true, "lang": "en", "asr": true, "source": "captions", "segments": [{"start": 1.57, "text": "..."}]}
 ```
 
-`start` is in seconds; `source` is `captions` or `whisper`. The full reference, with one anchor per error code, is served at `/api`.
-Errors share one envelope, `{"ok": false, "error": {"code", "message", "location", "doc"}}`:
+`segments` holds one entry per sentence; `start` is in seconds; `source` is `captions` or
+`whisper`. The full reference is written for AI agents and served twice from one source: as
+Markdown at `/llms.txt`, and as a page at `/api` with one anchor per error code, each code
+saying what the caller should do. Errors share one envelope, `{"ok": false, "error": {"code", "message", "location", "doc"}}`:
 an unknown or missing parameter or a bad link is refused with `422`, a spent budget with `429`
 and a `Retry-After` header.
 
