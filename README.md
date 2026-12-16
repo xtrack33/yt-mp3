@@ -11,7 +11,9 @@ format, click, download. A single Python file, no framework; `yt-dlp` and `ffmpe
 | **Text** | The video transcript as a `.txt`, plain or with `[mm:ss]` timestamps. |
 
 Every YouTube or TikTok download also writes its timestamped transcript next to the media file,
-when the transcript budget allows it (see below). A missing transcript never fails the download.
+when the transcript budget allows it (see below). The media link comes first; the `.txt` joins
+the file list when ready, which can take minutes when the speech has to be transcribed. A missing
+transcript never fails the download.
 
 WeChat Channels (视频号) videos are supported through a browser userscript served at
 `/wx-userscript.user.js`, which captures the video URL and its decryption key.
@@ -21,15 +23,17 @@ Files are deleted from the server 10 minutes after their first download.
 ## Transcripts
 
 A transcript is read from the video's captions: the original-language track first, then
-French or English. When the video has no captions (most TikToks), the audio is downloaded and
-the speech is transcribed on the server by [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+French or English (TikTok's automatic captions included). When the video has no captions, the
+speech is transcribed on the server by [whisper.cpp](https://github.com/ggml-org/whisper.cpp),
+from the file just downloaded, or from the audio fetched for an API call.
 Each `.txt` says where its text comes from: author captions, machine captions or Whisper.
 
 ### Speech-to-text (optional)
 
 `whisper-cli` runs as a child process for one transcript and exits, so the model is in RAM
 only while it transcribes. One transcript runs at a time. Videos longer than
-`YTMP3_WHISPER_MAX_SECONDS` (default 600) are refused rather than transcribed for half an hour.
+`YTMP3_WHISPER_MAX_SECONDS` (default 600) are refused rather than transcribed for half an hour;
+the API refuses them before downloading anything.
 
 ```bash
 git clone --depth 1 https://github.com/ggml-org/whisper.cpp /opt/whisper.cpp

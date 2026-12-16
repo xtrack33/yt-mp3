@@ -524,6 +524,7 @@ async function pollProgress(jobId) {
         status.textContent = data.file;
         addHistory(data.file);
         urlInput.value = '';
+        if (data.transcript_job) followTranscript(data.transcript_job);
       } else {
         status.className = 'error';
         status.textContent = data.error || 'Conversion failed';
@@ -536,6 +537,24 @@ async function pollProgress(jobId) {
     status.className = 'loading';
     status.innerHTML = '<span class="spinner"></span> ' + label +
       (pct !== null ? ' ' + pct + '%' : '...');
+  }
+}
+
+// The transcript of a download runs as its own job (Whisper can take minutes);
+// its .txt joins the file list when ready, without blocking the next download.
+async function followTranscript(jobId) {
+  while (true) {
+    await new Promise(r => setTimeout(r, 3000));
+    let data;
+    try {
+      data = await (await fetch('progress/' + jobId)).json();
+    } catch(e) {
+      continue;
+    }
+    if (data.done) {
+      if (data.ok) addHistory(data.file);
+      return;
+    }
   }
 }
 
@@ -1202,9 +1221,14 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                           "error": "Invalid YouTube, TikTok or Instagram link"})
             return
 
-        # Run the conversion in a background thread; the client polls
-        # /progress/<id> so the UI can show real download/encode percentages
-        # instead of a mute spinner.
+        self.respond({"ok": True, "job_id": self._start_job(
+            lambda prog: self._convert(url, fmt, quality, prog))})
+
+    @staticmethod
+    def _start_job(work):
+        """Run work(progress) -> result dict in a background thread. The client
+        polls /progress/<id>, so the UI shows real download/encode percentages
+        instead of a mute spinner. Returns the job id."""
         job_id = uuid.uuid4().hex
         with YTHandler._jobs_lock:
             cutoff = time.time() - 3600
@@ -1212,35 +1236,43 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                 YTHandler.jobs.pop(jid, None)
             YTHandler.jobs[job_id] = {"phase": "starting", "percent": 0,
                                       "done": False, "_t": time.time()}
-        threading.Thread(target=self._run_job,
-                         args=(job_id, url, fmt, quality), daemon=True).start()
-        self.respond({"ok": True, "job_id": job_id})
 
-    def _run_job(self, job_id, url, fmt, quality):
         def prog(**kw):
             with YTHandler._jobs_lock:
                 j = YTHandler.jobs.get(job_id)
                 if j is not None:
                     j.update(kw)
-        try:
-            if fmt in ("avi", "avi169"):
-                res = self.convert_avi(url, letterbox=(fmt == "avi169"),
-                                       quality=quality, progress=prog)
-            elif fmt == "mp4":
-                res = self.convert_mp4(url, progress=prog)
-            elif fmt == "txt":
-                res = self.convert_txt(url, timestamps=(quality == "stamps"),
-                                       progress=prog)
-            else:
-                res = self.convert_mp3(url, progress=prog)
-            if fmt != "txt" and res.get("ok") and re.match(TRANSCRIPT_HOST_RE, url):
-                res["transcript"] = self.convert_txt(url, True, prog)
-        except Exception as e:
-            res = {"ok": False, "error": str(e)[:200]}
-        res["done"] = True
-        res["_t"] = time.time()
-        with YTHandler._jobs_lock:
-            YTHandler.jobs[job_id] = res
+
+        def run():
+            try:
+                res = work(prog)
+            except Exception as e:
+                res = {"ok": False, "error": str(e)[:200]}
+            res["done"] = True
+            res["_t"] = time.time()
+            with YTHandler._jobs_lock:
+                YTHandler.jobs[job_id] = res
+
+        threading.Thread(target=run, daemon=True).start()
+        return job_id
+
+    def _convert(self, url, fmt, quality, prog):
+        if fmt in ("avi", "avi169"):
+            res = self.convert_avi(url, letterbox=(fmt == "avi169"),
+                                   quality=quality, progress=prog)
+        elif fmt == "mp4":
+            res = self.convert_mp4(url, progress=prog)
+        elif fmt == "txt":
+            return self.convert_txt(url, timestamps=(quality == "stamps"), progress=prog)
+        else:
+            res = self.convert_mp3(url, progress=prog)
+        if res.get("ok") and re.match(TRANSCRIPT_HOST_RE, url):
+            # The media link goes out now; the transcript (minutes when Whisper
+            # has to run) follows as its own job, reading the file on disk.
+            media = os.path.join(self.download_dir, res["file"])
+            res["transcript_job"] = self._start_job(
+                lambda p: self.convert_txt(url, True, p, media))
+        return res
 
     def handle_wx_post(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -1263,33 +1295,8 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             self.respond({"ok": False, "error": "decodeKey invalide (nombre attendu)"})
             return
         decode_key = int(key_raw)
-
-        job_id = uuid.uuid4().hex
-        with YTHandler._jobs_lock:
-            cutoff = time.time() - 3600
-            for jid in [j for j, s in YTHandler.jobs.items() if s.get("_t", 0) < cutoff]:
-                YTHandler.jobs.pop(jid, None)
-            YTHandler.jobs[job_id] = {"phase": "starting", "percent": 0,
-                                      "done": False, "_t": time.time()}
-        threading.Thread(target=self._run_wx_job,
-                         args=(job_id, url, decode_key, fmt, quality, title),
-                         daemon=True).start()
-        self.respond({"ok": True, "job_id": job_id})
-
-    def _run_wx_job(self, job_id, url, decode_key, fmt, quality, title):
-        def prog(**kw):
-            with YTHandler._jobs_lock:
-                j = YTHandler.jobs.get(job_id)
-                if j is not None:
-                    j.update(kw)
-        try:
-            res = self.convert_wx(url, decode_key, fmt, quality, title, prog)
-        except Exception as e:
-            res = {"ok": False, "error": str(e)[:200]}
-        res["done"] = True
-        res["_t"] = time.time()
-        with YTHandler._jobs_lock:
-            YTHandler.jobs[job_id] = res
+        self.respond({"ok": True, "job_id": self._start_job(
+            lambda prog: self.convert_wx(url, decode_key, fmt, quality, title, prog))})
 
     # --- subprocess helpers with live progress -----------------------------
 
@@ -1480,7 +1487,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             "code": err.code, "message": err.message, "location": err.location,
             "doc": "%s/api#%s" % (PUBLIC_URL, err.code)}}, headers)
 
-    def _transcript(self, url, progress=lambda **kw: None):
+    def _transcript(self, url, progress=lambda **kw: None, media=None):
         """Caption track of a video -> {lang, base, asr, items}. The only place that
         asks the platform for captions: .txt, the API and the transcript written with
         each download all go through here, so they share TRANSCRIPT_QUOTA."""
@@ -1512,45 +1519,57 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                                found[0])
                     break
             if not cap:
-                return self._whisper(url, tmp, progress)
+                return self._whisper(url, tmp, progress, media)
             progress(phase="encode", percent=50)
             asr, items = captions_to_items(os.path.join(tmp, cap))
         base, lang = os.path.splitext(cap)[0].rsplit(".", 1)
         return {"lang": lang, "base": base, "asr": asr, "items": items,
                 "source": "captions"}
 
-    def _whisper(self, url, tmp, progress):
-        """No caption track: download the audio and transcribe the speech."""
+    def _whisper(self, url, tmp, progress, media=None):
+        """No caption track: transcribe the speech of `media` (the file a download
+        just wrote), or of the audio fetched from the platform."""
         if not (os.path.isfile(WHISPER_BIN) and os.path.isfile(WHISPER_MODEL)):
             raise TranscriptError(404, "no_captions",
                                   "This video has no caption track and speech-to-text "
                                   "is not installed on this server.")
-        cmd = [YTDLP, "--newline", "-x", "--audio-format", "wav",
-               # whisper.cpp reads 16 kHz mono only
-               "--postprocessor-args", "ExtractAudio:-ar 16000 -ac 1",
-               "-S", "vcodec:h264", "--no-playlist",
-               "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
-        if FFMPEG:
-            cmd[1:1] = ["--ffmpeg-location", FFMPEG]
-        rc, out, err = self._stream_process(cmd, 300, self._ytdlp_cb(progress))
-        if rc == -9:
-            raise TranscriptError(504, "timeout", "Audio download timed out (>5 min).")
-        wav = next((f for f in os.listdir(tmp) if f.endswith(".wav")), None)
-        if not wav:
-            raise TranscriptError(502, "upstream_error", "Audio download failed: %s"
-                                  % (err.strip().split("\n")[-1][:200] or "no audio"))
-        duration = self._probe(os.path.join(tmp, wav))[0]
-        if duration > WHISPER_MAX_SECONDS:
-            raise TranscriptError(422, "audio_too_long",
-                                  "This video has no captions and its audio lasts %d s; "
-                                  "speech-to-text is limited to %d s."
-                                  % (duration, WHISPER_MAX_SECONDS),
-                                  location=["query", "url"])
+        too_long = TranscriptError(422, "audio_too_long",
+                                   "This video has no captions and lasts more than %d s, "
+                                   "the speech-to-text limit." % WHISPER_MAX_SECONDS,
+                                   location=["query", "url"])
+        if media and os.path.isfile(media):
+            src = media
+        else:
+            # The filter refuses long videos before any byte is fetched; `?` lets
+            # an unknown duration through to the ffprobe check below.
+            cmd = [YTDLP, "--newline", "-f", "bestaudio/best", "-S", "vcodec:h264",
+                   "--match-filter", "duration<=?%d" % WHISPER_MAX_SECONDS,
+                   "--no-playlist", "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
+            rc, out, err = self._stream_process(cmd, 300, self._ytdlp_cb(progress))
+            if rc == -9:
+                raise TranscriptError(504, "timeout", "Audio download timed out (>5 min).")
+            if "does not pass filter" in out:
+                raise too_long
+            got = [f for f in os.listdir(tmp) if not f.endswith(".part")]
+            if not got:
+                raise TranscriptError(502, "upstream_error", "Audio download failed: %s"
+                                      % (err.strip().split("\n")[-1][:200] or "no audio"))
+            src = os.path.join(tmp, got[0])
+        if self._probe(src)[0] > WHISPER_MAX_SECONDS:
+            raise too_long
+        wav = os.path.join(tmp, "speech.wav")
+        # whisper.cpp reads 16 kHz mono PCM only
+        rc, out, err = self._stream_process(
+            [FFMPEG or "ffmpeg", "-nostdin", "-y", "-i", src, "-vn",
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav], 300)
+        if rc != 0:
+            raise TranscriptError(502, "upstream_error", "Audio conversion failed: %s"
+                                  % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
         progress(phase="transcribe", percent=0)
         out_base = os.path.join(tmp, "whisper")
         with YTHandler._whisper_lock:
             rc, out, err = self._stream_process(
-                [WHISPER_BIN, "-m", WHISPER_MODEL, "-f", os.path.join(tmp, wav),
+                [WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav,
                  "-l", "auto", "-t", str(os.cpu_count() or 1), "-np",
                  "-oj", "-of", out_base], WHISPER_TIMEOUT)
         if rc == -9:
@@ -1561,33 +1580,36 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         with open(out_base + ".json", encoding="utf-8", errors="replace") as fh:
             data = json.load(fh)
         progress(phase="transcribe", percent=100)
-        return {"lang": data["result"]["language"], "base": os.path.splitext(wav)[0],
+        return {"lang": data["result"]["language"],
+                "base": os.path.splitext(os.path.basename(src))[0],
                 "asr": True, "source": "whisper",
                 "items": _dedupe([(seg["offsets"]["from"], seg["text"].strip())
                                   for seg in data["transcription"]])}
 
-    def write_transcript(self, url, timestamps, progress=lambda **kw: None):
+    def write_transcript(self, url, timestamps, progress=lambda **kw: None, media=None):
         """Write the transcript as a .txt in the download folder. Returns its name."""
-        t = self._transcript(url, progress)
-        origin = {True: "sous-titres auto-generes (ASR, transcription approximative)",
-                  False: "sous-titres rediges par l'auteur"}.get(
-                      t["asr"], "sous-titres de la plateforme (origine non indiquee)")
+        t = self._transcript(url, progress, media)
         if t["source"] == "whisper":
-            origin = "transcription de la voix par Whisper (%s)" % os.path.basename(WHISPER_MODEL)
+            origin = "speech transcribed by Whisper (%s)" % os.path.basename(WHISPER_MODEL)
+        else:
+            origin = {True: "machine-generated captions (approximate)",
+                      False: "captions written by the author"}.get(
+                          t["asr"], "platform captions (origin not stated)")
         name = "%s.%s.txt" % (t["base"], t["lang"])
         with open(os.path.join(self.download_dir, name), "w", encoding="utf-8") as fh:
-            fh.write("# %s\n%s | langue %s | %s\n\n%s\n"
+            fh.write("# %s\n%s | language %s | %s\n\n%s\n"
                      % (t["base"], url, t["lang"], origin,
                         _render_captions(t["items"], timestamps)))
         progress(phase="encode", percent=100)
         return name
 
-    def convert_txt(self, url, timestamps, progress):
-        """Save the video's captions as a plain .txt transcript (no media download).
-        Also the step that runs after every YouTube/TikTok download: best-effort,
-        a missing caption or a spent quota never fails the media file."""
+    def convert_txt(self, url, timestamps, progress, media=None):
+        """Save the video's transcript as a .txt (no media download unless Whisper
+        needs the audio). Also run as its own job after every YouTube/TikTok
+        download: best-effort, it never fails the media file."""
         try:
-            return {"ok": True, "file": self.write_transcript(url, timestamps, progress)}
+            return {"ok": True,
+                    "file": self.write_transcript(url, timestamps, progress, media)}
         except TranscriptError as e:
             return {"ok": False, "error": e.message}
         except Exception as e:
