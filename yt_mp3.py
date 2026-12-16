@@ -12,6 +12,8 @@ import argparse
 import mimetypes
 import urllib.parse
 import urllib.request
+import collections
+import math
 import glob
 import threading
 import uuid
@@ -25,6 +27,12 @@ DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 # Auto-detect yt-dlp and ffmpeg paths
 YTDLP = shutil.which("yt-dlp") or "/opt/homebrew/bin/yt-dlp"
 FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+# Transcripts (captions read from YouTube/TikTok) share one server-wide budget:
+# every call is one request to the platform, and the ban risk sits on the
+# server's outbound IP, so the cap is per server, not per client.
+TRANSCRIPT_PER_HOUR = int(os.environ.get("YTMP3_TRANSCRIPT_PER_HOUR", 5))
+PUBLIC_URL = os.environ.get("YTMP3_PUBLIC_URL", "https://yt.yumi-lab.com").rstrip("/")
+TRANSCRIPT_HOST_RE = r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com)/"
 
 
 # --- WeChat Channels (视频号) decryption --------------------------------------
@@ -881,18 +889,49 @@ def patch_avi_sps(filepath):
         f.write(bytes(avi))
 
 
+class HourlyQuota:
+    """Sliding window of one hour, in memory.
+    ponytail: single process only; a restart resets the window. Upgrade path:
+    a shared store (Redis or a file lock) once more than one worker runs."""
+
+    def __init__(self, limit, window=3600, clock=time.monotonic):
+        if limit < 1:
+            raise ValueError("YTMP3_TRANSCRIPT_PER_HOUR must be at least 1, got %d" % limit)
+        self.limit, self.window, self.clock = limit, window, clock
+        self._stamps = collections.deque()
+        self._lock = threading.Lock()
+
+    def take(self):
+        """-> (True, 0) when a slot was taken, else (False, seconds until one frees)."""
+        with self._lock:
+            now = self.clock()
+            while self._stamps and now - self._stamps[0] >= self.window:
+                self._stamps.popleft()
+            if len(self._stamps) < self.limit:
+                self._stamps.append(now)
+                return True, 0
+            return False, math.ceil(self.window - (now - self._stamps[0]))
+
+
+TRANSCRIPT_QUOTA = HourlyQuota(TRANSCRIPT_PER_HOUR)
+
+
+class TranscriptError(Exception):
+    """A refusal or failure, carrying the fields of the API error envelope."""
+
+    def __init__(self, status, code, message, location=None, retry_after=None):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+        self.location, self.retry_after = location, retry_after
+
+
 def _render_captions(items, timestamps):
     """[(ms, text)] -> transcript. Shared by every caption format we read."""
-    lines, prev = [], None
-    for ms, txt in items:
-        if not txt or txt == prev:      # rolling captions repeat the previous line
-            continue
-        prev = txt
-        lines.append("[%02d:%02d] %s" % (ms // 60000, ms // 1000 % 60, txt)
-                     if timestamps else txt)
+    lines = [("[%02d:%02d] %s" % (ms // 60000, ms // 1000 % 60, txt))
+             if timestamps else txt for ms, txt in items]
     if timestamps:
         return "\n".join(lines)
-    return re.sub(r"(?<=[.!?\u2026]) +", "\n", " ".join(lines))   # 1 phrase/ligne
+    return re.sub(r"(?<=[.!?…]) +", "\n", " ".join(lines))   # 1 phrase/ligne
 
 
 def _vtt_ms(stamp):
@@ -904,9 +943,19 @@ def _vtt_ms(stamp):
     return int((hrs * 3600 + mins * 60 + sec) * 1000)
 
 
-def captions_to_text(path, timestamps):
-    """Caption file -> (asr, text). asr is True for machine transcription, False
-    for author-written subtitles, None when the format does not say.
+def _dedupe(items):
+    """Drop empty cues and repeats: rolling captions repeat the previous line."""
+    out, prev = [], None
+    for ms, txt in items:
+        if txt and txt != prev:
+            out.append((ms, txt))
+            prev = txt
+    return out
+
+
+def captions_to_items(path):
+    """Caption file -> (asr, [(ms, text)]). asr is True for machine transcription,
+    False for author-written subtitles, None when the format does not say.
 
     YouTube serves srv3 (XML); TikTok only ever serves WebVTT."""
     if path.endswith(".srv3"):
@@ -916,7 +965,7 @@ def captions_to_text(path, timestamps):
         items = [(int(p.get("t") or 0),
                   re.sub(r"\s+", " ", "".join(p.itertext())).strip())
                  for p in root.iter("p")]
-        return asr, _render_captions(items, timestamps)
+        return asr, _dedupe(items)
 
     items = []
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -928,7 +977,31 @@ def captions_to_text(path, timestamps):
             txt = re.sub(r"<[^>]+>", "", " ".join(rows[stamp + 1:]))   # <c>, <00:00:01.000>
             items.append((_vtt_ms(rows[stamp].split("-->")[0].strip()),
                           re.sub(r"\s+", " ", txt).strip()))
-    return None, _render_captions(items, timestamps)
+    return None, _dedupe(items)
+
+
+API_DOC = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>YT-TIKTOK-MP3 API</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;line-height:1.5">
+<h1>API</h1>
+<h2 id="transcript">GET /api/transcript?url=LINK</h2>
+<p>Caption transcript of a YouTube or TikTok video, as JSON. Each segment has its start time in seconds.</p>
+<p>Limit: <b>5 transcripts per hour for the whole server</b>. Every call to the platform counts, including
+transcripts written next to a download. Requests refused for a bad parameter do not count.</p>
+<pre>{"ok": true, "lang": "en", "asr": true, "segments": [{"start": 1.25, "text": "..."}]}</pre>
+<h2>Errors</h2>
+<p>Every error has the same envelope: <code>{"ok": false, "error": {"code", "message", "location", "doc"}}</code>.
+<code>location</code> names the query parameter at fault.</p>
+<h3 id="unknown_parameter">unknown_parameter (422)</h3><p>Only <code>url</code> is accepted.</p>
+<h3 id="missing_parameter">missing_parameter (422)</h3><p>Send <code>url=LINK</code>.</p>
+<h3 id="invalid_url">invalid_url (422)</h3><p>The link must be a YouTube or TikTok video.</p>
+<h3 id="quota_exceeded">quota_exceeded (429)</h3><p>Hourly limit reached. Wait the seconds given in the
+<code>Retry-After</code> header, then send the same request again.</p>
+<h3 id="no_captions">no_captions (404)</h3><p>The video has no caption track (no subtitles, no automatic captions).</p>
+<h3 id="timeout">timeout (504)</h3><p>The platform did not answer within 3 minutes. Retry later.</p>
+<h3 id="upstream_error">upstream_error (502)</h3><p>Unexpected failure while reading the captions. The message says what failed.</p>
+</body></html>
+"""
 
 
 class YTHandler(http.server.BaseHTTPRequestHandler):
@@ -977,6 +1050,13 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             self.serve_file()
         elif self.path.startswith("/progress/"):
             self.serve_progress()
+        elif urllib.parse.urlparse(self.path).path == "/api/transcript":
+            self.serve_api_transcript()
+        elif urllib.parse.urlparse(self.path).path == "/api":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(API_DOC.encode())
         elif self.path.startswith("/wx/resolve"):
             self.serve_wx_resolve()
         elif self.path.startswith("/wx-userscript.user.js"):
@@ -1134,6 +1214,8 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                                        progress=prog)
             else:
                 res = self.convert_mp3(url, progress=prog)
+            if fmt != "txt" and res.get("ok") and re.match(TRANSCRIPT_HOST_RE, url):
+                res["transcript"] = self.convert_txt(url, True, prog)
         except Exception as e:
             res = {"ok": False, "error": str(e)[:200]}
         res["done"] = True
@@ -1363,49 +1445,112 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             return {"ok": False, "error": str(e)[:200]}
 
+    def send_json(self, status, data, headers=None):
+        payload = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_api_error(self, err):
+        headers = {"Retry-After": str(err.retry_after)} if err.retry_after else None
+        self.send_json(err.status, {"ok": False, "error": {
+            "code": err.code, "message": err.message, "location": err.location,
+            "doc": "%s/api#%s" % (PUBLIC_URL, err.code)}}, headers)
+
+    def _transcript(self, url, progress=lambda **kw: None):
+        """Caption track of a video -> {lang, base, asr, items}. The only place that
+        asks the platform for captions: .txt, the API and the transcript written with
+        each download all go through here, so they share TRANSCRIPT_QUOTA."""
+        ok, wait = TRANSCRIPT_QUOTA.take()
+        if not ok:
+            raise TranscriptError(429, "quota_exceeded",
+                                  "Transcript limit reached (%d per hour). Retry in %d s."
+                                  % (TRANSCRIPT_PER_HOUR, wait), retry_after=wait)
+        progress(phase="download", percent=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            cap = None
+            # Original track first (no machine translation); the second pass
+            # catches fr-CA, en-US, TikTok's eng-US, and the like.
+            for langs in (".*-orig", "fr.*,en.*"):
+                cmd = [YTDLP, "--newline", "--skip-download",
+                       "--write-subs", "--write-auto-subs", "--sub-langs", langs,
+                       "--sub-format", "srv3/vtt/best", "--no-playlist",
+                       "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
+                rc, out, err = self._stream_process(cmd, 180)
+                if rc == -9:
+                    raise TranscriptError(504, "timeout", "Caption fetch timed out (>3 min).")
+                found = sorted(f for f in os.listdir(tmp)
+                               if f.endswith((".srv3", ".vtt")))
+                if found:
+                    # A multi-audio video exposes one "original" track per dub;
+                    # keep a language we can read rather than an arbitrary one.
+                    cap = next((f for f in found
+                                if re.search(r"\.(fr|en)[\w-]*\.(srv3|vtt)$", f)),
+                               found[0])
+                    break
+            if not cap:
+                raise TranscriptError(404, "no_captions", "This video has no caption track.")
+            progress(phase="encode", percent=50)
+            asr, items = captions_to_items(os.path.join(tmp, cap))
+        base, lang = os.path.splitext(cap)[0].rsplit(".", 1)
+        return {"lang": lang, "base": base, "asr": asr, "items": items}
+
+    def write_transcript(self, url, timestamps, progress=lambda **kw: None):
+        """Write the transcript as a .txt in the download folder. Returns its name."""
+        t = self._transcript(url, progress)
+        origin = {True: "sous-titres auto-generes (ASR, transcription approximative)",
+                  False: "sous-titres rediges par l'auteur"}.get(
+                      t["asr"], "sous-titres de la plateforme (origine non indiquee)")
+        name = "%s.%s.txt" % (t["base"], t["lang"])
+        with open(os.path.join(self.download_dir, name), "w", encoding="utf-8") as fh:
+            fh.write("# %s\n%s | langue %s | %s\n\n%s\n"
+                     % (t["base"], url, t["lang"], origin,
+                        _render_captions(t["items"], timestamps)))
+        progress(phase="encode", percent=100)
+        return name
+
     def convert_txt(self, url, timestamps, progress):
-        """Save the video's captions as a plain .txt transcript (no media download)."""
+        """Save the video's captions as a plain .txt transcript (no media download).
+        Also the step that runs after every YouTube/TikTok download: best-effort,
+        a missing caption or a spent quota never fails the media file."""
         try:
-            progress(phase="download", percent=0)
-            with tempfile.TemporaryDirectory() as tmp:
-                cap = None
-                # Original track first (no machine translation); the second pass
-                # catches fr-CA, en-US, TikTok's eng-US, and the like.
-                for langs in (".*-orig", "fr.*,en.*"):
-                    cmd = [YTDLP, "--newline", "--skip-download",
-                           "--write-subs", "--write-auto-subs", "--sub-langs", langs,
-                           "--sub-format", "srv3/vtt/best", "--no-playlist",
-                           "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
-                    rc, out, err = self._stream_process(cmd, 180)
-                    if rc == -9:
-                        return {"ok": False, "error": "Timeout (>3min)"}
-                    found = sorted(f for f in os.listdir(tmp)
-                                   if f.endswith((".srv3", ".vtt")))
-                    if found:
-                        # A multi-audio video exposes one "original" track per dub;
-                        # keep a language we can read rather than an arbitrary one.
-                        cap = next((f for f in found
-                                    if re.search(r"\.(fr|en)[\w-]*\.(srv3|vtt)$", f)),
-                                   found[0])
-                        break
-                if not cap:
-                    return {"ok": False,
-                            "error": "Aucun sous-titre disponible sur cette video"}
-                progress(phase="encode", percent=50)
-                asr, body = captions_to_text(os.path.join(tmp, cap), timestamps)
-                base, lang = os.path.splitext(cap)[0].rsplit(".", 1)
-                origin = {True: "sous-titres auto-generes (ASR, transcription approximative)",
-                          False: "sous-titres rediges par l'auteur"}.get(
-                              asr, "sous-titres de la plateforme (origine non indiquee)")
-                name = base + "." + lang + ".txt"
-                with open(os.path.join(self.download_dir, name), "w",
-                          encoding="utf-8") as fh:
-                    fh.write("# %s\n%s | langue %s | %s\n\n%s\n"
-                             % (base, url, lang, origin, body))
-                progress(phase="encode", percent=100)
-                return {"ok": True, "file": name}
+            return {"ok": True, "file": self.write_transcript(url, timestamps, progress)}
+        except TranscriptError as e:
+            return {"ok": False, "error": e.message}
         except Exception as e:
             return {"ok": False, "error": str(e)[:200]}
+
+    def serve_api_transcript(self):
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query,
+                                       keep_blank_values=True)
+        for key in params:
+            if key != "url":
+                return self.send_api_error(TranscriptError(
+                    422, "unknown_parameter",
+                    "Unknown parameter `%s`. The only accepted parameter is `url`." % key,
+                    location=["query", key]))
+        url = (params.get("url") or [""])[0]
+        if not url:
+            return self.send_api_error(TranscriptError(
+                422, "missing_parameter", "Parameter `url` is required.",
+                location=["query", "url"]))
+        if not re.match(TRANSCRIPT_HOST_RE, url):
+            return self.send_api_error(TranscriptError(
+                422, "invalid_url", "`url` must be a YouTube or TikTok video link.",
+                location=["query", "url"]))
+        try:
+            t = self._transcript(url)
+        except TranscriptError as e:
+            return self.send_api_error(e)
+        except Exception as e:
+            return self.send_api_error(TranscriptError(502, "upstream_error", str(e)[:200]))
+        self.send_json(200, {"ok": True, "lang": t["lang"], "asr": t["asr"],
+                             "segments": [{"start": ms / 1000, "text": txt}
+                                          for ms, txt in t["items"]]})
 
     def convert_mp4(self, url, progress):
         try:
