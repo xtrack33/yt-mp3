@@ -213,7 +213,9 @@ HTML = """<!DOCTYPE html>
     margin-top: 8px;
   }
   .quality-row.visible { display: flex; }
-  .quality-btn {
+  /* voice-btn: same chip look as quality, kept separate because setQuality
+     clears .active on every .quality-btn */
+  .quality-btn, .voice-btn {
     flex: 1;
     padding: 8px;
     border: 2px solid #333;
@@ -226,13 +228,13 @@ HTML = """<!DOCTYPE html>
     text-align: center;
     transition: all .2s;
   }
-  .quality-btn.active {
+  .quality-btn.active, .voice-btn.active {
     border-color: #ff8800;
     color: #fff;
     background: #1e1e1e;
   }
-  .quality-btn:hover { border-color: #555; }
-  .quality-btn.active:hover { border-color: #ff8800; }
+  .quality-btn:hover, .voice-btn:hover { border-color: #555; }
+  .quality-btn.active:hover, .voice-btn.active:hover { border-color: #ff8800; }
   .btn-convert {
     width: 100%;
     margin-top: 16px;
@@ -271,8 +273,14 @@ HTML = """<!DOCTYPE html>
     margin-right: 8px;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .history { margin-top: 24px; }
-  .history h3 { font-size: 13px; color: #666; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 1px; }
+  .history, .kids { margin-top: 24px; }
+  .kids-row { display: flex; gap: 8px; }
+  .kids-row .btn-convert { margin-top: 0; }
+  .kids-row .btn-convert:disabled { cursor: default; }
+  .kids-row + .kids-row { margin-top: 8px; flex-wrap: wrap; }
+  .voice-btn { flex: 1 1 80px; }
+  #kidsStatus { margin-top: 8px; font-size: 12px; color: #fca5a5; text-align: center; }
+  .history h3, .kids h3 { font-size: 13px; color: #666; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 1px; }
   .history-item {
     display: flex;
     align-items: center;
@@ -358,6 +366,15 @@ HTML = """<!DOCTYPE html>
   <div class="history" id="historyBox" style="display:none">
     <h3>Files</h3>
     <div id="historyList"></div>
+  </div>
+  <div class="kids">
+    <h3 id="kidsTitle"></h3>
+    <div class="kids-row">
+      <button class="btn-convert" id="recBtn" onclick="toggleRec()"></button>
+      <button class="btn-convert" id="playBtn" onclick="playVoice()" disabled></button>
+    </div>
+    <div class="kids-row" id="filterRow"></div>
+    <div id="kidsStatus"></div>
   </div>
 </div>
 <script>
@@ -519,6 +536,176 @@ function addHistory(filename) {
   d.appendChild(name);
   d.appendChild(dl);
   historyList.prepend(d);
+}
+
+// Kids game: record a voice clip, play it back through a voice filter,
+// optionally reversed. Browser-only, never sent to the server; a new
+// recording replaces the previous one.
+const KIDS_LABEL = {
+  title: 'Voix rigolotes',
+  record: 'Enregistrer',
+  stop: 'Stop',
+  play: 'Écouter',
+  reverse: 'À l’envers',
+  noMic: 'Micro indisponible',
+  badClip: 'Enregistrement illisible, recommence'
+};
+// Each filter wires the clip source into `out`, a fresh node per playback.
+const VOICE_FILTERS = {
+  normal: {label: 'Normal', apply: (src, out) => src.connect(out)},
+  chipmunk: {label: 'Écureuil', apply: (src, out) => {
+    src.playbackRate.value = 1.8;
+    src.connect(out);
+  }},
+  giant: {label: 'Géant', apply: (src, out) => {
+    src.playbackRate.value = 0.6;
+    src.connect(out);
+  }},
+  robot: {label: 'Robot', apply: (src, out) => {
+    // ring modulation: the voice multiplied by a 50 Hz sine
+    const ring = audioCtx.createGain();
+    ring.gain.value = 0;
+    const osc = audioCtx.createOscillator();
+    osc.frequency.value = 50;
+    osc.connect(ring.gain);
+    osc.start();
+    src.addEventListener('ended', () => osc.stop());
+    src.connect(ring).connect(out);
+  }},
+  echo: {label: 'Écho', apply: (src, out) => {
+    const delay = audioCtx.createDelay(1);
+    delay.delayTime.value = 0.3;
+    const feedback = audioCtx.createGain();
+    feedback.gain.value = 0.4;
+    src.connect(out);
+    src.connect(delay).connect(feedback).connect(delay);
+    feedback.connect(out);
+  }},
+  megaphone: {label: 'Mégaphone', apply: (src, out) => {
+    const band = audioCtx.createBiquadFilter();
+    band.type = 'bandpass';
+    band.frequency.value = 1500;
+    const crunch = audioCtx.createWaveShaper();
+    crunch.curve = new Float32Array(256).map((_, i) => Math.tanh((i / 255 * 2 - 1) * 4));
+    src.connect(band).connect(crunch).connect(out);
+  }},
+  cave: {label: 'Grotte', apply: (src, out) => {
+    // reverb: 2.5 s of fading noise as the room's impulse response
+    const ir = audioCtx.createBuffer(2, Math.floor(audioCtx.sampleRate * 2.5), audioCtx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const d = ir.getChannelData(c);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3);
+    }
+    const reverb = audioCtx.createConvolver();
+    reverb.buffer = ir;
+    src.connect(out);
+    src.connect(reverb).connect(out);
+  }},
+  alien: {label: 'Alien', apply: (src, out) => {
+    // vibrato: a short delay whose length wobbles 6 times a second
+    const delay = audioCtx.createDelay(0.1);
+    delay.delayTime.value = 0.01;
+    const lfo = audioCtx.createOscillator();
+    lfo.frequency.value = 6;
+    const depth = audioCtx.createGain();
+    depth.gain.value = 0.004;
+    lfo.connect(depth).connect(delay.delayTime);
+    lfo.start();
+    src.addEventListener('ended', () => lfo.stop());
+    src.connect(delay).connect(out);
+  }}
+};
+const recBtn = document.getElementById('recBtn');
+const playBtn = document.getElementById('playBtn');
+const kidsStatus = document.getElementById('kidsStatus');
+const filterRow = document.getElementById('filterRow');
+document.getElementById('kidsTitle').textContent = KIDS_LABEL.title;
+recBtn.textContent = KIDS_LABEL.record;
+playBtn.textContent = KIDS_LABEL.play;
+let audioCtx = null, recorder = null, clips = null, playing = null, playOut = null;
+let voiceFilter = 'normal', backwards = true;
+
+function voiceButton(label, onclick) {
+  const b = document.createElement('div');
+  b.className = 'voice-btn';
+  b.textContent = label;
+  b.onclick = onclick;
+  filterRow.appendChild(b);
+  return b;
+}
+const revBtn = voiceButton(KIDS_LABEL.reverse, () => {
+  backwards = !backwards;
+  revBtn.classList.toggle('active', backwards);
+  if (clips) playVoice();
+});
+revBtn.classList.add('active');
+for (const [key, f] of Object.entries(VOICE_FILTERS)) {
+  const b = voiceButton(f.label, () => {
+    voiceFilter = key;
+    filterRow.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('active', x === b));
+    if (clips) playVoice();
+  });
+  b.dataset.f = key;
+  b.classList.toggle('active', key === voiceFilter);
+}
+
+function reversedCopy(buf) {
+  const r = audioCtx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate);
+  for (let c = 0; c < buf.numberOfChannels; c++) r.copyToChannel(buf.getChannelData(c).slice().reverse(), c);
+  return r;
+}
+
+async function toggleRec() {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+  // created inside the click so mobile browsers allow it to play sound
+  audioCtx = audioCtx || new AudioContext();
+  audioCtx.resume();
+  if (navigator.audioSession) navigator.audioSession.type = 'auto';
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: true});
+  } catch (e) {
+    kidsStatus.textContent = KIDS_LABEL.noMic + ' (' + e.name + ')';
+    return;
+  }
+  if (playing) playing.stop();
+  clips = null;
+  playBtn.disabled = true;
+  kidsStatus.textContent = '';
+  const chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    recBtn.textContent = KIDS_LABEL.record;
+    try {
+      const blob = new Blob(chunks, {type: recorder.mimeType});
+      const buf = await audioCtx.decodeAudioData(await blob.arrayBuffer());
+      clips = {forward: buf, backward: reversedCopy(buf)};
+      playBtn.disabled = false;
+    } catch (e) {
+      kidsStatus.textContent = KIDS_LABEL.badClip + ' (' + e.name + ')';
+    }
+  };
+  recorder.start();
+  recBtn.textContent = KIDS_LABEL.stop;
+}
+
+function playVoice() {
+  // iOS: the mic capture switches the page to call mode (quiet, silenced by
+  // the mute switch) and suspends the context; hand it back to playback and
+  // wake the context inside this tap
+  if (navigator.audioSession) navigator.audioSession.type = 'playback';
+  audioCtx.resume();
+  if (playing) playing.stop();
+  // dropping the previous output also cuts its echo or reverb tail
+  if (playOut) playOut.disconnect();
+  playOut = audioCtx.createGain();
+  playOut.connect(audioCtx.destination);
+  playing = audioCtx.createBufferSource();
+  playing.buffer = backwards ? clips.backward : clips.forward;
+  VOICE_FILTERS[voiceFilter].apply(playing, playOut);
+  playing.start();
 }
 </script>
 </body>
