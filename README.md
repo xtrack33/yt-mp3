@@ -59,7 +59,12 @@ Measured on the production server (1 vCPU AMD EPYC, 422 MB RAM) with an 11 s cli
 The gap between time and CPU time is swap: with more RAM, `base` becomes usable and is more
 accurate. Point `YTMP3_WHISPER_MODEL` at it.
 
-When the API needs Whisper, the request stays open until the text is ready (about 3 times the
+End to end on that server, caption lookups and audio included: a 19 s video took 93 s through
+the API, and a 27 s TikTok got its transcript 100 s after its media link. In French,
+`tiny-q5_1` is readable but misspells words (`polymique` for `polémique`), and on music it can
+report the wrong language.
+
+When the API needs Whisper, the request stays open until the text is ready (about 5 times the
 audio length here), so a reverse proxy in front needs a long timeout (`ProxyTimeout 1800`).
 
 ### API

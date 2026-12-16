@@ -36,7 +36,7 @@ PUBLIC_URL = os.environ.get("YTMP3_PUBLIC_URL", "https://yt.yumi-lab.com").rstri
 # process for one transcript and exits, so the model leaves RAM as soon as the
 # text is out; nothing stays loaded between transcripts.
 WHISPER_BIN = os.environ.get("YTMP3_WHISPER_BIN") or shutil.which("whisper-cli") or ""
-# tiny-q5_1: on a 1-core / 422 MB server it takes ~2.6x the audio length; the
+# tiny-q5_1: on a 1-core / 422 MB server a transcript takes 4-5x the audio length; the
 # larger models spend minutes in swap for the same 11 s clip (measured).
 WHISPER_MODEL = os.environ.get("YTMP3_WHISPER_MODEL",
                                "/opt/whisper.cpp/models/ggml-tiny-q5_1.bin")
@@ -1017,7 +1017,7 @@ API_DOC = """<!DOCTYPE html>
 <h2 id="transcript">GET /api/transcript?url=LINK</h2>
 <p>Transcript of a YouTube or TikTok video, as JSON. Each segment has its start time in seconds.
 The captions of the video are used when it has some (<code>"source": "captions"</code>); otherwise the speech
-is transcribed on the server by Whisper (<code>"source": "whisper"</code>), which takes about 3 times the length
+is transcribed on the server by Whisper (<code>"source": "whisper"</code>), which takes about 5 times the length
 of the audio. The request stays open until the transcript is ready.</p>
 <p>Limit: <b>%(per_hour)d transcripts per hour for the whole server</b>. Every call to the platform counts, including
 transcripts written next to a download. Requests refused for a bad parameter do not count.</p>
