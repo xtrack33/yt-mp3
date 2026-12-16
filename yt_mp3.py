@@ -32,6 +32,16 @@ FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
 # server's outbound IP, so the cap is per server, not per client.
 TRANSCRIPT_PER_HOUR = int(os.environ.get("YTMP3_TRANSCRIPT_PER_HOUR", 5))
 PUBLIC_URL = os.environ.get("YTMP3_PUBLIC_URL", "https://yt.yumi-lab.com").rstrip("/")
+# Speech-to-text (whisper.cpp) for videos without captions. It runs as a child
+# process for one transcript and exits, so the model leaves RAM as soon as the
+# text is out; nothing stays loaded between transcripts.
+WHISPER_BIN = os.environ.get("YTMP3_WHISPER_BIN") or shutil.which("whisper-cli") or ""
+# tiny-q5_1: on a 1-core / 422 MB server it takes ~2.6x the audio length; the
+# larger models spend minutes in swap for the same 11 s clip (measured).
+WHISPER_MODEL = os.environ.get("YTMP3_WHISPER_MODEL",
+                               "/opt/whisper.cpp/models/ggml-tiny-q5_1.bin")
+WHISPER_MAX_SECONDS = int(os.environ.get("YTMP3_WHISPER_MAX_SECONDS", 600))
+WHISPER_TIMEOUT = 1800
 TRANSCRIPT_HOST_RE = r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com)/"
 
 
@@ -452,7 +462,8 @@ const PHASE_LABEL = {
   download: 'Downloading',
   encode: 'Converting',
   remux: 'Packaging',
-  finalize: 'Finalizing'
+  finalize: 'Finalizing',
+  transcribe: 'Transcribing'
 };
 
 async function convert() {
@@ -985,10 +996,13 @@ API_DOC = """<!DOCTYPE html>
 <body style="font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;line-height:1.5">
 <h1>API</h1>
 <h2 id="transcript">GET /api/transcript?url=LINK</h2>
-<p>Caption transcript of a YouTube or TikTok video, as JSON. Each segment has its start time in seconds.</p>
-<p>Limit: <b>5 transcripts per hour for the whole server</b>. Every call to the platform counts, including
+<p>Transcript of a YouTube or TikTok video, as JSON. Each segment has its start time in seconds.
+The captions of the video are used when it has some (<code>"source": "captions"</code>); otherwise the speech
+is transcribed on the server by Whisper (<code>"source": "whisper"</code>), which takes about 3 times the length
+of the audio. The request stays open until the transcript is ready.</p>
+<p>Limit: <b>%(per_hour)d transcripts per hour for the whole server</b>. Every call to the platform counts, including
 transcripts written next to a download. Requests refused for a bad parameter do not count.</p>
-<pre>{"ok": true, "lang": "en", "asr": true, "segments": [{"start": 1.25, "text": "..."}]}</pre>
+<pre>{"ok": true, "lang": "en", "asr": true, "source": "captions", "segments": [{"start": 1.25, "text": "..."}]}</pre>
 <h2>Errors</h2>
 <p>Every error has the same envelope: <code>{"ok": false, "error": {"code", "message", "location", "doc"}}</code>.
 <code>location</code> names the query parameter at fault.</p>
@@ -997,11 +1011,13 @@ transcripts written next to a download. Requests refused for a bad parameter do 
 <h3 id="invalid_url">invalid_url (422)</h3><p>The link must be a YouTube or TikTok video.</p>
 <h3 id="quota_exceeded">quota_exceeded (429)</h3><p>Hourly limit reached. Wait the seconds given in the
 <code>Retry-After</code> header, then send the same request again.</p>
-<h3 id="no_captions">no_captions (404)</h3><p>The video has no caption track (no subtitles, no automatic captions).</p>
-<h3 id="timeout">timeout (504)</h3><p>The platform did not answer within 3 minutes. Retry later.</p>
+<h3 id="no_captions">no_captions (404)</h3><p>The video has no caption track and speech-to-text is not installed.</p>
+<h3 id="audio_too_long">audio_too_long (422)</h3><p>The video has no captions and is longer than the speech-to-text
+limit (%(max_min)d minutes). Use a shorter video.</p>
+<h3 id="timeout">timeout (504)</h3><p>The platform or the speech-to-text did not finish in time. Retry later.</p>
 <h3 id="upstream_error">upstream_error (502)</h3><p>Unexpected failure while reading the captions. The message says what failed.</p>
 </body></html>
-"""
+""" % {"per_hour": TRANSCRIPT_PER_HOUR, "max_min": WHISPER_MAX_SECONDS // 60}
 
 
 class YTHandler(http.server.BaseHTTPRequestHandler):
@@ -1013,6 +1029,9 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
     # Conversion jobs: id -> progress state, polled by the client at /progress/<id>
     jobs = {}
     _jobs_lock = threading.Lock()
+    # One speech-to-text at a time: on a small server two models side by side
+    # would push each other into swap.
+    _whisper_lock = threading.Lock()
 
     @classmethod
     def schedule_delete(cls, filepath, delay=600):
@@ -1493,11 +1512,59 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                                found[0])
                     break
             if not cap:
-                raise TranscriptError(404, "no_captions", "This video has no caption track.")
+                return self._whisper(url, tmp, progress)
             progress(phase="encode", percent=50)
             asr, items = captions_to_items(os.path.join(tmp, cap))
         base, lang = os.path.splitext(cap)[0].rsplit(".", 1)
-        return {"lang": lang, "base": base, "asr": asr, "items": items}
+        return {"lang": lang, "base": base, "asr": asr, "items": items,
+                "source": "captions"}
+
+    def _whisper(self, url, tmp, progress):
+        """No caption track: download the audio and transcribe the speech."""
+        if not (os.path.isfile(WHISPER_BIN) and os.path.isfile(WHISPER_MODEL)):
+            raise TranscriptError(404, "no_captions",
+                                  "This video has no caption track and speech-to-text "
+                                  "is not installed on this server.")
+        cmd = [YTDLP, "--newline", "-x", "--audio-format", "wav",
+               # whisper.cpp reads 16 kHz mono only
+               "--postprocessor-args", "ExtractAudio:-ar 16000 -ac 1",
+               "-S", "vcodec:h264", "--no-playlist",
+               "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
+        if FFMPEG:
+            cmd[1:1] = ["--ffmpeg-location", FFMPEG]
+        rc, out, err = self._stream_process(cmd, 300, self._ytdlp_cb(progress))
+        if rc == -9:
+            raise TranscriptError(504, "timeout", "Audio download timed out (>5 min).")
+        wav = next((f for f in os.listdir(tmp) if f.endswith(".wav")), None)
+        if not wav:
+            raise TranscriptError(502, "upstream_error", "Audio download failed: %s"
+                                  % (err.strip().split("\n")[-1][:200] or "no audio"))
+        duration = self._probe(os.path.join(tmp, wav))[0]
+        if duration > WHISPER_MAX_SECONDS:
+            raise TranscriptError(422, "audio_too_long",
+                                  "This video has no captions and its audio lasts %d s; "
+                                  "speech-to-text is limited to %d s."
+                                  % (duration, WHISPER_MAX_SECONDS),
+                                  location=["query", "url"])
+        progress(phase="transcribe", percent=0)
+        out_base = os.path.join(tmp, "whisper")
+        with YTHandler._whisper_lock:
+            rc, out, err = self._stream_process(
+                [WHISPER_BIN, "-m", WHISPER_MODEL, "-f", os.path.join(tmp, wav),
+                 "-l", "auto", "-t", str(os.cpu_count() or 1), "-np",
+                 "-oj", "-of", out_base], WHISPER_TIMEOUT)
+        if rc == -9:
+            raise TranscriptError(504, "timeout", "Speech-to-text timed out (>30 min).")
+        if rc != 0 or not os.path.isfile(out_base + ".json"):
+            raise TranscriptError(502, "upstream_error", "Speech-to-text failed: %s"
+                                  % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
+        with open(out_base + ".json", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        progress(phase="transcribe", percent=100)
+        return {"lang": data["result"]["language"], "base": os.path.splitext(wav)[0],
+                "asr": True, "source": "whisper",
+                "items": _dedupe([(seg["offsets"]["from"], seg["text"].strip())
+                                  for seg in data["transcription"]])}
 
     def write_transcript(self, url, timestamps, progress=lambda **kw: None):
         """Write the transcript as a .txt in the download folder. Returns its name."""
@@ -1505,6 +1572,8 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         origin = {True: "sous-titres auto-generes (ASR, transcription approximative)",
                   False: "sous-titres rediges par l'auteur"}.get(
                       t["asr"], "sous-titres de la plateforme (origine non indiquee)")
+        if t["source"] == "whisper":
+            origin = "transcription de la voix par Whisper (%s)" % os.path.basename(WHISPER_MODEL)
         name = "%s.%s.txt" % (t["base"], t["lang"])
         with open(os.path.join(self.download_dir, name), "w", encoding="utf-8") as fh:
             fh.write("# %s\n%s | langue %s | %s\n\n%s\n"
@@ -1549,6 +1618,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             return self.send_api_error(TranscriptError(502, "upstream_error", str(e)[:200]))
         self.send_json(200, {"ok": True, "lang": t["lang"], "asr": t["asr"],
+                             "source": t["source"],
                              "segments": [{"start": ms / 1000, "text": txt}
                                           for ms, txt in t["items"]]})
 

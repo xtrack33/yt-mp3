@@ -21,8 +21,42 @@ Files are deleted from the server 10 minutes after their first download.
 ## Transcripts
 
 A transcript is read from the video's captions: the original-language track first, then
-French or English. Each `.txt` says whether the captions were written by the author or
-machine-generated.
+French or English. When the video has no captions (most TikToks), the audio is downloaded and
+the speech is transcribed on the server by [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+Each `.txt` says where its text comes from: author captions, machine captions or Whisper.
+
+### Speech-to-text (optional)
+
+`whisper-cli` runs as a child process for one transcript and exits, so the model is in RAM
+only while it transcribes. One transcript runs at a time. Videos longer than
+`YTMP3_WHISPER_MAX_SECONDS` (default 600) are refused rather than transcribed for half an hour.
+
+```bash
+git clone --depth 1 https://github.com/ggml-org/whisper.cpp /opt/whisper.cpp
+cd /opt/whisper.cpp
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+cmake --build build --target whisper-cli
+cp build/bin/whisper-cli /usr/local/bin/
+sh models/download-ggml-model.sh tiny-q5_1
+```
+
+On a server with little RAM, compile elsewhere for the same distribution and copy the binary:
+the compiler alone pushes a 422 MB server deep into swap.
+
+Measured on the production server (1 vCPU AMD EPYC, 422 MB RAM) with an 11 s clip:
+
+| Model | Time | CPU time |
+|---|---|---|
+| `tiny-q5_1` (default) | 28 s | 6 s |
+| `tiny` | 120 to 170 s | 7 s |
+| `base-q5_1` | 205 s | 16 s |
+| `base` | 273 s | n/a |
+
+The gap between time and CPU time is swap: with more RAM, `base` becomes usable and is more
+accurate. Point `YTMP3_WHISPER_MODEL` at it.
+
+When the API needs Whisper, the request stays open until the text is ready (about 3 times the
+audio length here), so a reverse proxy in front needs a long timeout (`ProxyTimeout 1800`).
 
 ### API
 
@@ -31,10 +65,10 @@ GET /api/transcript?url=<YouTube or TikTok link>
 ```
 
 ```json
-{"ok": true, "lang": "en", "asr": true, "segments": [{"start": 1.57, "text": "..."}]}
+{"ok": true, "lang": "en", "asr": true, "source": "captions", "segments": [{"start": 1.57, "text": "..."}]}
 ```
 
-`start` is in seconds. The full reference, with one anchor per error code, is served at `/api`.
+`start` is in seconds; `source` is `captions` or `whisper`. The full reference, with one anchor per error code, is served at `/api`.
 Errors share one envelope, `{"ok": false, "error": {"code", "message", "location", "doc"}}`:
 an unknown or missing parameter or a bad link is refused with `422`, a spent budget with `429`
 and a `Retry-After` header.
@@ -87,6 +121,9 @@ ProxyPassReverse /yt-mp3/ http://127.0.0.1:8899/
 | `--host` | `YTMP3_HOST` | `127.0.0.1` |
 | | `YTMP3_TRANSCRIPT_PER_HOUR` | `5` |
 | | `YTMP3_PUBLIC_URL` (base of the doc links in API errors) | `https://yt.yumi-lab.com` |
+| | `YTMP3_WHISPER_BIN` | `whisper-cli` on the `PATH` |
+| | `YTMP3_WHISPER_MODEL` | `/opt/whisper.cpp/models/ggml-tiny-q5_1.bin` |
+| | `YTMP3_WHISPER_MAX_SECONDS` | `600` |
 
 ## Update
 
