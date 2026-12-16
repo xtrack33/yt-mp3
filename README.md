@@ -29,7 +29,7 @@ from the file just downloaded, or from the audio fetched for an API call.
 Each `.txt` says where its text comes from: author captions, machine captions or Whisper.
 
 The transcript has one line per sentence, timed at the sentence's first word (Whisper) or the
-caption line it starts in. A sentence running past 15 s is cut at its next comma. YouTube's
+caption line it starts in. A sentence running past 10 s is cut at its next comma or at the end of a caption or Whisper segment. YouTube's
 automatic captions carry no punctuation, so they keep one line per caption.
 
 ### Speech-to-text (optional)

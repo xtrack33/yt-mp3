@@ -1011,37 +1011,51 @@ def _dedupe(items):
     return out
 
 
-# A sentence running longer than this is also cut at its next comma, so every
-# segment can still be located precisely (small Whisper models punctuate sparsely).
-SENTENCE_MAX_MS = 15000
+# A sentence running longer than this is also cut at its next comma or segment end,
+# so every line can still be located precisely (small Whisper models punctuate
+# sparsely).
+SENTENCE_MAX_MS = 10000
 _CLAUSE_END = re.compile(r"[,;:\uff0c\u3001]$")
 _SENTENCE_END = re.compile(r"[.!?…。！？][\"'»”)\]]*$")
 
 
-def _by_sentence(units):
-    """[(ms, text)] -> one (ms, sentence) per sentence, timed at the unit where the
-    sentence starts. Units are words (Whisper) or caption cues, each text carrying
-    its own leading space. A sentence past SENTENCE_MAX_MS ends at its next comma. Text without any sentence end (YouTube automatic
-    captions are unpunctuated) cannot be split: its units are kept as they are.
+def _by_sentence(segments):
+    """Segments -> one (ms, sentence) per sentence, timed at the unit where the
+    sentence starts. A segment is a list of (ms, text) units: a caption cue is one
+    unit, a Whisper segment one unit per token; each text carries its own leading
+    space. Past SENTENCE_MAX_MS a sentence also ends at a comma or a segment end.
+    Text without any sentence end (YouTube automatic captions, sometimes Whisper)
+    cannot be split: its segments are kept as they are.
     ponytail: a period inside an abbreviation ("M. Dupont") ends a sentence;
     a real sentence splitter would be the upgrade."""
-    if not any(_SENTENCE_END.search(t.strip()) for _, t in units):
-        return [(ms, t.strip()) for ms, t in units if t.strip()]
-    out, words, start = [], [], None
-    for ms, text in units:
-        # A cue may close one sentence and open the next one.
-        for piece in re.split(r"(?<=[.!?…。！？])(?= )", text):
-            if not piece.strip():
-                continue
-            if start is None:
-                start = ms
-            words.append(piece)
-            if _SENTENCE_END.search(piece.strip()) or (
-                    ms - start >= SENTENCE_MAX_MS and _CLAUSE_END.search(piece.strip())):
-                out.append((start, "".join(words).strip()))
-                words, start = [], None
-    if words:
-        out.append((start, "".join(words).strip()))
+    joined = [(seg[0][0], "".join(t for _, t in seg).strip()) for seg in segments if seg]
+    if not any(_SENTENCE_END.search(t) or re.search(r"[.!?…。！？] ", t)
+               for _, t in joined):
+        return [(ms, t) for ms, t in joined if t]
+    out, words, start = [], [], [None]
+
+    def close():
+        text = "".join(words).strip()
+        if text:
+            out.append((start[0], text))
+        words.clear()
+        start[0] = None
+
+    for seg in segments:
+        for ms, text in seg:
+            # A cue may close one sentence and open the next one.
+            for piece in re.split(r"(?<=[.!?…。！？])(?= )", text):
+                if not piece.strip():
+                    continue
+                if start[0] is None:
+                    start[0] = ms
+                words.append(piece)
+                if _SENTENCE_END.search(piece.strip()) or (
+                        ms - start[0] >= SENTENCE_MAX_MS and _CLAUSE_END.search(piece.strip())):
+                    close()
+        if words and seg and seg[-1][0] - start[0] >= SENTENCE_MAX_MS:
+            close()
+    close()
     return out
 
 
@@ -1057,7 +1071,7 @@ def captions_to_items(path):
         items = [(int(p.get("t") or 0),
                   re.sub(r"\s+", " ", "".join(p.itertext())).strip())
                  for p in root.iter("p")]
-        return asr, _by_sentence([(ms, " " + t) for ms, t in _dedupe(items)])
+        return asr, _by_sentence([[(ms, " " + t)] for ms, t in _dedupe(items)])
 
     items = []
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -1069,7 +1083,7 @@ def captions_to_items(path):
             txt = re.sub(r"<[^>]+>", "", " ".join(rows[stamp + 1:]))   # <c>, <00:00:01.000>
             items.append((_vtt_ms(rows[stamp].split("-->")[0].strip()),
                           re.sub(r"\s+", " ", txt).strip()))
-    return None, _by_sentence([(ms, " " + t) for ms, t in _dedupe(items)])
+    return None, _by_sentence([[(ms, " " + t)] for ms, t in _dedupe(items)])
 
 
 def api_doc_markdown():
@@ -1097,11 +1111,11 @@ Answer (200):
 segment. Punctuated sources give one sentence per segment.)
 
 - `segments`: the transcript in order, one entry per sentence. A sentence running past
-  %(sentence_s)d seconds is cut at its next comma. `start` is the second where the segment
+  %(sentence_s)d seconds is cut at its next comma or pause. `start` is the second where the segment
   begins, counted from the start of the video. To point at a moment, quote
   `start`; on YouTube, `&t=<start rounded down>s` opens the video there.
-- Text without punctuation (YouTube automatic captions) cannot be cut into sentences: each
-  segment is then one caption line.
+- Text without punctuation (YouTube automatic captions, sometimes Whisper) cannot be cut
+  into sentences: each segment is then one caption line, or one stretch of speech.
 - `source`: `captions` when the video has its own subtitles (answers within seconds), `whisper`
   when the speech is transcribed on this server. Whisper takes about 5 times the audio
   length and is limited to %(max_min)d minutes of audio. The audio is cut into %(chunk_min)d-minute
@@ -1679,17 +1693,17 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             raise TranscriptError("upstream_error", "Audio conversion failed: %s"
                                   % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
         progress(phase="transcribe", percent=0)
-        words, offset_ms, lang = [], 0, None
+        segments, offset_ms, lang = [], 0, None
         with YTHandler._whisper_lock:
             for i, chunk in enumerate(chunks):
                 wav = os.path.join(chunk_dir, chunk)
                 seconds = self._probe(wav)[0]
                 # One process per chunk: it exits after its chunk, handing its RAM
-                # back. -ml 1 -sow makes one segment per word, with its timing.
+                # back. -ojf adds the timing of every token to each segment.
                 rc, out, err = self._stream_process(
                     [WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav,
                      "-l", "auto", "-t", str(os.cpu_count() or 1), "-np",
-                     "-ml", "1", "-sow", "-oj", "-of", wav], 300 + int(10 * seconds))
+                     "-ojf", "-of", wav], 300 + int(10 * seconds))
                 if rc == -9:
                     raise TranscriptError("timeout", "Speech-to-text timed out.")
                 if rc != 0 or not os.path.isfile(wav + ".json"):
@@ -1703,12 +1717,14 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                 # ponytail: the word cut by a chunk boundary can come out garbled
                 # (one per hour); cutting on a silence would be the upgrade.
                 end_ms = int(seconds * 1000)
-                words += [(offset_ms + min(seg["offsets"]["from"], end_ms), seg["text"])
-                          for seg in data["transcription"]]
+                segments += [[(offset_ms + min(tok["offsets"]["from"], end_ms), tok["text"])
+                              for tok in seg["tokens"]
+                              if not tok["text"].startswith("[_")]   # [_BEG_], [_TT_n]
+                             for seg in data["transcription"]]
                 offset_ms += int(seconds * 1000)
                 progress(phase="transcribe", percent=100.0 * (i + 1) / len(chunks))
         return {"lang": lang, "base": os.path.splitext(os.path.basename(src))[0],
-                "asr": True, "source": "whisper", "items": _by_sentence(words)}
+                "asr": True, "source": "whisper", "items": _by_sentence(segments)}
 
     def write_transcript(self, url, timestamps, progress=lambda **kw: None, media=None):
         """Write the transcript as a .txt in the download folder. Returns its name."""
