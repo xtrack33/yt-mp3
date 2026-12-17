@@ -34,12 +34,14 @@ automatic captions carry no punctuation, so they keep one line per caption.
 
 ### Speech-to-text (optional)
 
-`whisper-cli` runs as a child process for one transcript and exits, so the model is in RAM
-only while it transcribes. The audio is always cut into 60-minute chunks, one process each,
-because `whisper-cli` holds its whole input in RAM (about 230 MB per hour of audio); timings
-stay continuous across chunks. One transcript runs at a time. Videos longer than
-`YTMP3_WHISPER_MAX_SECONDS` (default 600) are refused rather than transcribed for half an hour;
-the API refuses them before downloading anything.
+The audio is cut into 1-minute chunks. Each chunk gets its own `whisper-cli` process, on one
+thread at the lowest priority (`nice 19`): it loads the model, transcribes its minute and
+exits, handing its RAM back, so the site and the downloads keep the CPU first. Timings stay
+continuous across chunks. One transcript runs at a time.
+
+Downloads and the Text format transcribe the whole video, however long, in the background.
+Only the API, which keeps its request open, refuses videos longer than
+`YTMP3_WHISPER_MAX_SECONDS` (default 600), before downloading anything.
 
 ```bash
 git clone --depth 1 https://github.com/ggml-org/whisper.cpp /opt/whisper.cpp
@@ -65,13 +67,15 @@ Measured on the production server (1 vCPU AMD EPYC, 422 MB RAM) with an 11 s cli
 The gap between time and CPU time is swap: with more RAM, `base` becomes usable and is more
 accurate. Point `YTMP3_WHISPER_MODEL` at it.
 
-End to end on that server, caption lookups and audio included: a 19 s video took 93 s through
-the API, and a 27 s TikTok got its transcript 100 s after its media link. In French,
+On that server one minute of audio takes about 67 s, so a 10-minute video gets its
+transcript about 11 minutes after its media link. Chunks matter: a single 5-minute run swapped
+for more than 55 minutes. End to end, caption lookups and audio included, a 19 s video took 93 s
+through the API. In French,
 `tiny-q5_1` is readable but misspells words (`polymique` for `polémique`), and on music it can
 report the wrong language.
 
-When the API needs Whisper, the request stays open until the text is ready (about 5 times the
-audio length here), so a reverse proxy in front needs a long timeout (`ProxyTimeout 1800`).
+When the API needs Whisper, the request stays open until the text is ready (about the audio
+length here), so a reverse proxy in front needs a long timeout (`ProxyTimeout 1800`).
 
 ### API
 

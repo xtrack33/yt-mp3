@@ -37,14 +37,17 @@ PUBLIC_URL = os.environ.get("YTMP3_PUBLIC_URL", "https://yt.yumi-lab.com").rstri
 # process for one transcript and exits, so the model leaves RAM as soon as the
 # text is out; nothing stays loaded between transcripts.
 WHISPER_BIN = os.environ.get("YTMP3_WHISPER_BIN") or shutil.which("whisper-cli") or ""
-# tiny-q5_1: on a 1-core / 422 MB server a transcript takes 4-5x the audio length; the
+# tiny-q5_1: on a 1-core / 422 MB server one minute of audio takes about 67 s; the
 # larger models spend minutes in swap for the same 11 s clip (measured).
 WHISPER_MODEL = os.environ.get("YTMP3_WHISPER_MODEL",
                                "/opt/whisper.cpp/models/ggml-tiny-q5_1.bin")
+# Only the API is limited: it keeps the request open while Whisper runs. Downloads
+# and the Text format transcribe the whole video, however long, in the background.
 WHISPER_MAX_SECONDS = int(os.environ.get("YTMP3_WHISPER_MAX_SECONDS", 600))
-# Audio is always cut into chunks this long: whisper-cli holds its whole input in
-# RAM as 32-bit floats (~230 MB per hour of audio).
-WHISPER_CHUNK_SECONDS = 3600
+# Audio is always cut into chunks this long, one whisper-cli process each, so RAM
+# stays small: on the 422 MB server a single 5-minute run swapped past 55 min,
+# while each 1-minute chunk takes about 67 s.
+WHISPER_CHUNK_SECONDS = 60
 # Links accepted for download and transcript alike.
 HOST_RE = r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com|instagram\.com)/"
 
@@ -959,8 +962,8 @@ API_ERRORS = {
     "invalid_url": (422, "Send a YouTube (youtube.com, youtu.be), TikTok (tiktok.com) or "
                          "Instagram (instagram.com) video link."),
     "audio_too_long": (422, "The video has no captions and its audio is longer than the "
-                            "speech-to-text limit (%d minutes). Retrying will not help: pick "
-                            "another video." % (WHISPER_MAX_SECONDS // 60)),
+                            "API's speech-to-text limit (%d minutes). Retrying will not help: "
+                            "download it from the web page, which transcribes any length." % (WHISPER_MAX_SECONDS // 60)),
     "quota_exceeded": (429, "The hourly limit is reached. Wait the number of seconds given in "
                             "the `Retry-After` header (also in the message), then send the "
                             "same request again."),
@@ -1120,8 +1123,9 @@ segment. Punctuated sources give one sentence per segment.)
 - Text without punctuation (YouTube automatic captions, sometimes Whisper) cannot be cut
   into sentences: each segment is then one caption line, or one stretch of speech.
 - `source`: `captions` when the video has its own subtitles (answers within seconds), `whisper`
-  when the speech is transcribed on this server. Whisper takes about 5 times the audio
-  length and is limited to %(max_min)d minutes of audio. The audio is cut into %(chunk_min)d-minute
+  when the speech is transcribed on this server. Whisper takes about the audio length
+  (one minute of audio in about 67 s) and this API accepts up to %(max_min)d minutes of audio;
+  the web page transcribes longer videos. The audio is cut into %(chunk_min)d-minute
   chunks; `start` stays continuous across them.
 - `asr`: `true` for machine transcription (automatic captions or Whisper), `false` for
   subtitles written by the author, `null` when the platform does not say. Machine text can
@@ -1611,7 +1615,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             "code": err.code, "message": err.message, "location": err.location,
             "doc": "%s/api#%s" % (PUBLIC_URL, err.code)}}, headers)
 
-    def _transcript(self, url, progress=lambda **kw: None, media=None):
+    def _transcript(self, url, progress=lambda **kw: None, media=None, limit=None):
         """Caption track of a video -> {lang, base, asr, items}. The only place that
         asks the platform for captions: .txt, the API and the transcript written with
         each download all go through here, so they share TRANSCRIPT_QUOTA."""
@@ -1643,23 +1647,24 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                                found[0])
                     break
             if not cap:
-                return self._whisper(url, tmp, progress, media)
+                return self._whisper(url, tmp, progress, media, limit)
             progress(phase="encode", percent=50)
             asr, items = captions_to_items(os.path.join(tmp, cap))
         base, lang = os.path.splitext(cap)[0].rsplit(".", 1)
         return {"lang": lang, "base": base, "asr": asr, "items": items,
                 "source": "captions"}
 
-    def _whisper(self, url, tmp, progress, media=None):
+    def _whisper(self, url, tmp, progress, media=None, limit=None):
         """No caption track: transcribe the speech of `media` (the file a download
-        just wrote), or of the audio fetched from the platform."""
+        just wrote), or of the audio fetched from the platform. `limit` (seconds)
+        refuses longer audio; None transcribes it all."""
         if not (os.path.isfile(WHISPER_BIN) and os.path.isfile(WHISPER_MODEL)):
             raise TranscriptError("no_captions",
                                   "This video has no caption track and speech-to-text "
                                   "is not installed on this server.")
         too_long = TranscriptError("audio_too_long",
                                    "This video has no captions and lasts more than %d s, "
-                                   "the speech-to-text limit." % WHISPER_MAX_SECONDS,
+                                   "the speech-to-text limit." % (limit or 0),
                                    location=["query", "url"])
         if media and os.path.isfile(media):
             src = media
@@ -1667,8 +1672,9 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             # The filter refuses long videos before any byte is fetched; `?` lets
             # an unknown duration through to the ffprobe check below.
             cmd = [YTDLP, "--newline", "-f", "bestaudio/best", "-S", "vcodec:h264",
-                   "--match-filter", "duration<=?%d" % WHISPER_MAX_SECONDS,
                    "--no-playlist", "-o", os.path.join(tmp, "%(title)s.%(ext)s"), url]
+            if limit:
+                cmd[1:1] = ["--match-filter", "duration<=?%d" % limit]
             rc, out, err = self._stream_process(cmd, 300, self._ytdlp_cb(progress))
             if rc == -9:
                 raise TranscriptError("timeout", "Audio download timed out (>5 min).")
@@ -1680,7 +1686,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                                       % (err.strip().split("\n")[-1][:200] or "no audio"))
             src = os.path.join(tmp, got[0])
         duration, vcodec, acodec = self._probe(src)
-        if duration > WHISPER_MAX_SECONDS:
+        if limit and duration > limit:
             raise too_long
         if vcodec and not acodec:
             raise TranscriptError("no_audio", "This video has no captions and no sound track.")
@@ -1704,10 +1710,11 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                 wav = os.path.join(chunk_dir, chunk)
                 seconds = self._probe(wav)[0]
                 # One process per chunk: it exits after its chunk, handing its RAM
-                # back. -ojf adds the timing of every token to each segment.
+                # back. One thread at the lowest priority, so the site and the
+                # downloads keep the CPU first. -ojf adds the timing of every token.
                 rc, out, err = self._stream_process(
-                    [WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav,
-                     "-l", "auto", "-t", str(os.cpu_count() or 1), "-np",
+                    ["nice", "-n", "19", WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav,
+                     "-l", "auto", "-t", "1", "-np",
                      "-ojf", "-of", wav], 300 + int(10 * seconds))
                 if rc == -9:
                     raise TranscriptError("timeout", "Speech-to-text timed out.")
@@ -1720,7 +1727,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                 # Whisper may stamp the last word of a chunk just past its end;
                 # clamp it so times keep increasing into the next chunk.
                 # ponytail: the word cut by a chunk boundary can come out garbled
-                # (one per hour); cutting on a silence would be the upgrade.
+                # (one per minute); cutting on a silence would be the upgrade.
                 end_ms = int(seconds * 1000)
                 segments += [[(offset_ms + min(tok["offsets"]["from"], end_ms), tok["text"])
                               for tok in seg["tokens"]
@@ -1779,7 +1786,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                 "invalid_url", "`url` must be a YouTube, TikTok or Instagram video link.",
                 location=["query", "url"]))
         try:
-            t = self._transcript(url)
+            t = self._transcript(url, limit=WHISPER_MAX_SECONDS)
         except TranscriptError as e:
             return self.send_api_error(e)
         except Exception as e:
