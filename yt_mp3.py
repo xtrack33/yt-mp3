@@ -964,6 +964,8 @@ API_ERRORS = {
     "quota_exceeded": (429, "The hourly limit is reached. Wait the number of seconds given in "
                             "the `Retry-After` header (also in the message), then send the "
                             "same request again."),
+    "no_audio": (404, "The video has no captions and no sound track: there is nothing to "
+                      "transcribe. Retrying will not help."),
     "no_captions": (404, "The video has no captions and this server has no speech-to-text. "
                          "Retrying will not help."),
     "timeout": (504, "The platform or the speech-to-text did not finish in time. Retry once, "
@@ -1677,9 +1679,11 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                 raise TranscriptError("upstream_error", "Audio download failed: %s"
                                       % (err.strip().split("\n")[-1][:200] or "no audio"))
             src = os.path.join(tmp, got[0])
-        duration = self._probe(src)[0]
+        duration, vcodec, acodec = self._probe(src)
         if duration > WHISPER_MAX_SECONDS:
             raise too_long
+        if vcodec and not acodec:
+            raise TranscriptError("no_audio", "This video has no captions and no sound track.")
         chunk_dir = os.path.join(tmp, "chunks")
         os.mkdir(chunk_dir)
         # whisper.cpp reads 16 kHz mono PCM only. PCM cuts on any sample, so the
