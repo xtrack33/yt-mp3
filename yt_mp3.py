@@ -28,7 +28,7 @@ DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 # Auto-detect yt-dlp and ffmpeg paths
 YTDLP = shutil.which("yt-dlp") or "/opt/homebrew/bin/yt-dlp"
 FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-# Transcripts (captions read from YouTube/TikTok) share one server-wide budget:
+# Transcripts (captions read from YouTube/TikTok, else Whisper) share one server-wide budget:
 # every call is one request to the platform, and the ban risk sits on the
 # server's outbound IP, so the cap is per server, not per client.
 TRANSCRIPT_PER_HOUR = int(os.environ.get("YTMP3_TRANSCRIPT_PER_HOUR", 5))
@@ -45,7 +45,8 @@ WHISPER_MAX_SECONDS = int(os.environ.get("YTMP3_WHISPER_MAX_SECONDS", 600))
 # Audio is always cut into chunks this long: whisper-cli holds its whole input in
 # RAM as 32-bit floats (~230 MB per hour of audio).
 WHISPER_CHUNK_SECONDS = 3600
-TRANSCRIPT_HOST_RE = r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com)/"
+# Links accepted for download and transcript alike.
+HOST_RE = r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com|instagram\.com)/"
 
 
 # --- WeChat Channels (视频号) decryption --------------------------------------
@@ -955,8 +956,8 @@ API_ERRORS = {
     "unknown_parameter": (422, "Only `url` is accepted. Drop the other parameters and send the "
                                "request again."),
     "missing_parameter": (422, "Add `url=<video link>` to the query string."),
-    "invalid_url": (422, "Send a YouTube (youtube.com, youtu.be) or TikTok (tiktok.com) video "
-                         "link."),
+    "invalid_url": (422, "Send a YouTube (youtube.com, youtu.be), TikTok (tiktok.com) or "
+                         "Instagram (instagram.com) video link."),
     "audio_too_long": (422, "The video has no captions and its audio is longer than the "
                             "speech-to-text limit (%d minutes). Retrying will not help: pick "
                             "another video." % (WHISPER_MAX_SECONDS // 60)),
@@ -1092,7 +1093,7 @@ def api_doc_markdown():
                          for code, (status, fix) in API_ERRORS.items())
     return """# YT-TIKTOK-MP3 API
 
-> Timestamped transcript of a YouTube or TikTok video, one sentence per segment, as JSON.
+> Timestamped transcript of a YouTube, TikTok or Instagram video, one sentence per segment, as JSON.
 > No key, no account: one GET request, which stays open until the transcript is ready.
 
 ## transcript: GET /api/transcript?url=<video link>
@@ -1337,7 +1338,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
         fmt = body.get("format", "mp3")
         quality = body.get("quality", "hq")
 
-        if not re.match(r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com|instagram\.com)/", url):
+        if not re.match(HOST_RE, url):
             self.respond({"ok": False,
                           "error": "Invalid YouTube, TikTok or Instagram link"})
             return
@@ -1387,7 +1388,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             return self.convert_txt(url, timestamps=(quality == "stamps"), progress=prog)
         else:
             res = self.convert_mp3(url, progress=prog)
-        if res.get("ok") and re.match(TRANSCRIPT_HOST_RE, url):
+        if res.get("ok") and re.match(HOST_RE, url):
             # The media link goes out now; the transcript (minutes when Whisper
             # has to run) follows as its own job, reading the file on disk.
             media = os.path.join(self.download_dir, res["file"])
@@ -1745,7 +1746,7 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
 
     def convert_txt(self, url, timestamps, progress, media=None):
         """Save the video's transcript as a .txt (no media download unless Whisper
-        needs the audio). Also run as its own job after every YouTube/TikTok
+        needs the audio). Also run as its own job after every YouTube/TikTok/Instagram
         download: best-effort, it never fails the media file."""
         try:
             return {"ok": True,
@@ -1769,9 +1770,9 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             return self.send_api_error(TranscriptError(
                 "missing_parameter", "Parameter `url` is required.",
                 location=["query", "url"]))
-        if not re.match(TRANSCRIPT_HOST_RE, url):
+        if not re.match(HOST_RE, url):
             return self.send_api_error(TranscriptError(
-                "invalid_url", "`url` must be a YouTube or TikTok video link.",
+                "invalid_url", "`url` must be a YouTube, TikTok or Instagram video link.",
                 location=["query", "url"]))
         try:
             t = self._transcript(url)

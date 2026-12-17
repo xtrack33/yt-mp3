@@ -10,7 +10,7 @@ format, click, download. A single Python file, no framework; `yt-dlp` and `ffmpe
 | **AVI** | Fullscreen 854x480 or 16:9 1280x720, H.264 + PCM, for portable media players. The *Aigo* preset targets the Aigo player (portrait, all-intra, 20 fps). |
 | **Text** | The video transcript as a `.txt`, plain or with `[mm:ss]` timestamps. |
 
-Every YouTube or TikTok download also writes its timestamped transcript next to the media file,
+Every YouTube, TikTok or Instagram download also writes its timestamped transcript next to the media file,
 when the transcript budget allows it (see below). The media link comes first; the `.txt` joins
 the file list when ready, which can take minutes when the speech has to be transcribed. A missing
 transcript never fails the download.
@@ -23,8 +23,8 @@ Files are deleted from the server 10 minutes after their first download.
 ## Transcripts
 
 A transcript is read from the video's captions: the original-language track first, then
-French or English (TikTok's automatic captions included). When the video has no captions, the
-speech is transcribed on the server by [whisper.cpp](https://github.com/ggml-org/whisper.cpp),
+French or English (TikTok's automatic captions included). When the video has no captions (always
+the case on Instagram), the speech is transcribed on the server by [whisper.cpp](https://github.com/ggml-org/whisper.cpp),
 from the file just downloaded, or from the audio fetched for an API call.
 Each `.txt` says where its text comes from: author captions, machine captions or Whisper.
 
@@ -76,7 +76,7 @@ audio length here), so a reverse proxy in front needs a long timeout (`ProxyTime
 ### API
 
 ```
-GET /api/transcript?url=<YouTube or TikTok link>
+GET /api/transcript?url=<YouTube, TikTok or Instagram link>
 ```
 
 ```json
