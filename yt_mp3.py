@@ -1790,9 +1790,13 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
                                           for ms, txt in t["items"]]})
 
     def convert_mp4(self, url, progress):
+        # Instagram's combined files are H.264/AAC but carry no codec label, so
+        # "-S vcodec:h264" cannot see them and the 720p pick lands on VP9 DASH,
+        # which then needs a full re-encode. Take the combined file first there.
+        first = "best/" if "instagram.com/" in url else ""
         try:
             tmp_file, err = self._download_tmp(
-                url, "bestvideo[height<=720]+bestaudio/best[height<=720]/best", progress)
+                url, first + "bestvideo[height<=720]+bestaudio/best[height<=720]/best", progress)
             if not tmp_file:
                 return {"ok": False, "error": err}
             base_name = os.path.basename(tmp_file).rsplit("_tmp.", 1)[0]
