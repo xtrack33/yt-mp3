@@ -13,6 +13,7 @@ import mimetypes
 import urllib.parse
 import urllib.request
 import collections
+import difflib
 import math
 import glob
 import html
@@ -20,6 +21,7 @@ import threading
 import uuid
 import time
 import tempfile
+import wave
 import xml.etree.ElementTree as ET
 
 DEFAULT_PORT = 8899
@@ -48,6 +50,9 @@ WHISPER_MAX_SECONDS = int(os.environ.get("YTMP3_WHISPER_MAX_SECONDS", 600))
 # stays small: on the 422 MB server a single 5-minute run swapped past 55 min,
 # while each 1-minute chunk takes about 67 s.
 WHISPER_CHUNK_SECONDS = 60
+# Each chunk runs this much into the next one; the two transcripts are joined on the
+# words they share there, so no word is cut by a chunk boundary.
+WHISPER_OVERLAP_SECONDS = 5
 # Links accepted for download and transcript alike.
 HOST_RE = r"https?://(www\.|vm\.|vt\.)?(youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com|instagram\.com)/"
 
@@ -1025,6 +1030,47 @@ _CLAUSE_END = re.compile(r"[,;:\uff0c\u3001]$")
 _SENTENCE_END = re.compile(r"[.!?…。！？][\"'»”)\]]*$")
 
 
+def _whisper_words(data, offset_ms, length_ms):
+    """whisper-cli -ojf output -> [(ms, word, ends_segment)], times from the start of
+    the audio. Tokens are joined into words: a token without a leading space continues
+    the word before it. Whisper may stamp a word just past the end of its chunk
+    (length_ms long), so times are clamped to it."""
+    out = []
+    for seg in data["transcription"]:
+        words = []
+        for tok in seg["tokens"]:
+            if tok["text"].startswith("[_"):          # [_BEG_], [_TT_n]
+                continue
+            if words and not tok["text"].startswith(" "):
+                words[-1][1] += tok["text"]
+            else:
+                words.append([offset_ms + min(tok["offsets"]["from"], length_ms), tok["text"]])
+        out += [(ms, text, i == len(words) - 1) for i, (ms, text) in enumerate(words)]
+    return out
+
+
+def _stitch(done, new, overlap_start, overlap_end):
+    """Join the words of the next chunk to the words so far; both transcribed the audio
+    between overlap_start and overlap_end (ms). The splice goes in the middle of the
+    longest run of words both read alike, away from either chunk's cut edge, so no
+    word is lost or doubled. Without two such words, it falls back to the middle of the
+    overlap by time.
+    ponytail: Whisper's word times are off by up to ~0.5 s, so that fallback can
+    double or drop one word."""
+    def key(w):
+        return re.sub(r"\W", "", w[1].lower())
+    i0 = next((i for i, w in enumerate(done) if w[0] >= overlap_start - 1000), len(done))
+    j1 = next((j for j, w in enumerate(new) if w[0] > overlap_end + 1000), len(new))
+    a, b = [key(w) for w in done[i0:]], [key(w) for w in new[:j1]]
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match(
+        0, len(a), 0, len(b))
+    if m.size >= 2:
+        half = m.size // 2
+        return done[:i0 + m.a + half] + new[m.b + half:]
+    mid = (overlap_start + overlap_end) // 2
+    return [w for w in done if w[0] < mid] + [w for w in new if w[0] >= mid]
+
+
 def _by_sentence(segments):
     """Segments -> one (ms, sentence) per sentence, timed at the unit where the
     sentence starts. A segment is a list of (ms, text) units: a caption cue is one
@@ -1126,7 +1172,8 @@ segment. Punctuated sources give one sentence per segment.)
   when the speech is transcribed on this server. Whisper takes about the audio length
   (one minute of audio in about 67 s) and this API accepts up to %(max_min)d minutes of audio;
   the web page transcribes longer videos. The audio is cut into %(chunk_min)d-minute
-  chunks; `start` stays continuous across them.
+  chunks that overlap by %(overlap_s)d s and are joined on the words they share; `start` stays
+  continuous across them.
 - `asr`: `true` for machine transcription (automatic captions or Whisper), `false` for
   subtitles written by the author, `null` when the platform does not say. Machine text can
   misspell names and rare words.
@@ -1148,7 +1195,8 @@ at fault (`["query", "url"]`), or is `null`. Find the code below and do what it 
 
 %(errors)s
 """ % {"base": PUBLIC_URL, "per_hour": TRANSCRIPT_PER_HOUR, "max_min": WHISPER_MAX_SECONDS // 60,
-       "chunk_min": WHISPER_CHUNK_SECONDS // 60, "sentence_s": SENTENCE_MAX_MS // 1000,
+       "chunk_min": WHISPER_CHUNK_SECONDS // 60, "overlap_s": WHISPER_OVERLAP_SECONDS,
+       "sentence_s": SENTENCE_MAX_MS // 1000,
        "errors": errors}
 
 
@@ -1690,51 +1738,57 @@ class YTHandler(http.server.BaseHTTPRequestHandler):
             raise too_long
         if vcodec and not acodec:
             raise TranscriptError("no_audio", "This video has no captions and no sound track.")
-        chunk_dir = os.path.join(tmp, "chunks")
-        os.mkdir(chunk_dir)
-        # whisper.cpp reads 16 kHz mono PCM only. PCM cuts on any sample, so the
-        # chunks join back without a gap.
+        # whisper.cpp reads 16 kHz mono PCM only.
+        audio = os.path.join(tmp, "audio.wav")
         rc, out, err = self._stream_process(
             [FFMPEG or "ffmpeg", "-nostdin", "-y", "-i", src, "-vn",
-             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
-             "-f", "segment", "-segment_time", str(WHISPER_CHUNK_SECONDS),
-             os.path.join(chunk_dir, "%03d.wav")], max(300, int(duration)))
-        chunks = sorted(f for f in os.listdir(chunk_dir) if f.endswith(".wav"))
-        if rc != 0 or not chunks:
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", audio], max(300, int(duration)))
+        if rc != 0 or not os.path.isfile(audio):
             raise TranscriptError("upstream_error", "Audio conversion failed: %s"
                                   % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
+        chunk = os.path.join(tmp, "chunk.wav")
         progress(phase="transcribe", percent=0)
-        segments, offset_ms, lang = [], 0, None
-        with YTHandler._whisper_lock:
-            for i, chunk in enumerate(chunks):
-                wav = os.path.join(chunk_dir, chunk)
-                seconds = self._probe(wav)[0]
+        words, lang = [], None
+        with YTHandler._whisper_lock, wave.open(audio, "rb") as pcm:
+            rate, total = pcm.getframerate(), pcm.getnframes()
+            step, extra = WHISPER_CHUNK_SECONDS * rate, WHISPER_OVERLAP_SECONDS * rate
+            # The last chunk must reach past the overlap of the one before it.
+            starts = range(0, max(total - extra, 1), step)
+            for i, start in enumerate(starts):
+                pcm.setpos(start)
+                frames = pcm.readframes(step + extra)
+                with wave.open(chunk, "wb") as out_wav:
+                    out_wav.setparams(pcm.getparams())
+                    out_wav.writeframes(frames)
+                seconds = len(frames) / pcm.getsampwidth() / rate
                 # One process per chunk: it exits after its chunk, handing its RAM
                 # back. One thread at the lowest priority, so the site and the
                 # downloads keep the CPU first. -ojf adds the timing of every token.
                 rc, out, err = self._stream_process(
-                    ["nice", "-n", "19", WHISPER_BIN, "-m", WHISPER_MODEL, "-f", wav,
+                    ["nice", "-n", "19", WHISPER_BIN, "-m", WHISPER_MODEL, "-f", chunk,
                      "-l", "auto", "-t", "1", "-np",
-                     "-ojf", "-of", wav], 300 + int(10 * seconds))
+                     "-ojf", "-of", chunk], 300 + int(10 * seconds))
                 if rc == -9:
                     raise TranscriptError("timeout", "Speech-to-text timed out.")
-                if rc != 0 or not os.path.isfile(wav + ".json"):
+                if rc != 0 or not os.path.isfile(chunk + ".json"):
                     raise TranscriptError("upstream_error", "Speech-to-text failed: %s"
                                           % (err.strip().split("\n")[-1][:200] or "rc=%d" % rc))
-                with open(wav + ".json", encoding="utf-8", errors="replace") as fh:
+                with open(chunk + ".json", encoding="utf-8", errors="replace") as fh:
                     data = json.load(fh)
+                os.remove(chunk + ".json")
                 lang = lang or data["result"]["language"]
-                # Whisper may stamp the last word of a chunk just past its end;
-                # clamp it so times keep increasing into the next chunk.
-                # ponytail: the word cut by a chunk boundary can come out garbled
-                # (one per minute); cutting on a silence would be the upgrade.
-                end_ms = int(seconds * 1000)
-                segments += [[(offset_ms + min(tok["offsets"]["from"], end_ms), tok["text"])
-                              for tok in seg["tokens"]
-                              if not tok["text"].startswith("[_")]   # [_BEG_], [_TT_n]
-                             for seg in data["transcription"]]
-                offset_ms += int(seconds * 1000)
-                progress(phase="transcribe", percent=100.0 * (i + 1) / len(chunks))
+                start_ms = start * 1000 // rate
+                new = _whisper_words(data, start_ms, int(seconds * 1000))
+                words = _stitch(words, new, start_ms, start_ms + extra * 1000 // rate) \
+                    if i else new
+                progress(phase="transcribe", percent=100.0 * (i + 1) / len(starts))
+        segments, cur = [], []
+        for ms, text, ends_segment in words:
+            cur.append((ms, text))
+            if ends_segment:
+                segments.append(cur)
+                cur = []
+        segments += [cur] if cur else []
         return {"lang": lang, "base": os.path.splitext(os.path.basename(src))[0],
                 "asr": True, "source": "whisper", "items": _by_sentence(segments)}
 

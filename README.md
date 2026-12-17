@@ -36,8 +36,12 @@ automatic captions carry no punctuation, so they keep one line per caption.
 
 The audio is cut into 1-minute chunks. Each chunk gets its own `whisper-cli` process, on one
 thread at the lowest priority (`nice 19`): it loads the model, transcribes its minute and
-exits, handing its RAM back, so the site and the downloads keep the CPU first. Timings stay
-continuous across chunks. One transcript runs at a time.
+exits, handing its RAM back, so the site and the downloads keep the CPU first. Each chunk runs
+5 s into the next one, and the two transcripts are joined in the middle of the words they both
+read there, so no word is cut at a chunk boundary and none is doubled; sentences run across
+chunks. On a 5-minute speech every join was found that way (4 to 8 shared words); without a
+shared word, the join falls back to the middle of the overlap by time. Timings stay continuous.
+One transcript runs at a time.
 
 Downloads and the Text format transcribe the whole video, however long, in the background.
 Only the API, which keeps its request open, refuses videos longer than
